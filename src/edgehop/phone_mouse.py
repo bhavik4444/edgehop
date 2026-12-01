@@ -662,6 +662,17 @@ class Controller:
                              "Unpair 'Laptop Mouse' on the phone, then use 'Pair a phone...'.")
         return False
 
+    def reregister_hid(self):
+        mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), GATT_MANAGER_IFACE)
+        self.report.notifying = False  # BlueZ forgets it along with the app
+
+        def register(*_):
+            mgr.RegisterApplication(APP_PATH, dbus.Dictionary({}, signature="sv"),
+                                    reply_handler=lambda: None,
+                                    error_handler=lambda e: log(f"Re-registering mouse service failed: {e}"))
+
+        mgr.UnregisterApplication(APP_PATH, reply_handler=register, error_handler=register)
+
     def nudge_phone(self):
         """Make a bonded phone subscribe again.
 
@@ -742,8 +753,11 @@ class Controller:
         else:
             log(f"Bluetooth disconnected: {name}")
             if is_phone:
-                # The next link goes through nudge_phone() before it's trusted.
+                # Make the next link start exactly like a fresh run (which is
+                # reliable): re-register the mouse service so BlueZ forgets
+                # the old subscription, and the phone must subscribe anew.
                 self.link_checked = False
+                self.reregister_hid()
             self.refresh_phone_link()
             # Make sure we're advertising again so the phone can come back.
             GLib.timeout_add(500, self.restart_advertising)

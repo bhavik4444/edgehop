@@ -384,6 +384,10 @@ class EdgeHop:
             except dbus.DBusException:
                 pass
             self.enabled = False
+            # GNOME may drop the barrier on Disable; set it again now (while
+            # disabled) so the next Enable has a real barrier to arm.
+            self.barrier_ready = False
+            self._setup_barrier()
 
     def set_side(self, side):
         """Move the hand-off to another screen edge."""
