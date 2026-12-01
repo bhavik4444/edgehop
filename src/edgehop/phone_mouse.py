@@ -98,6 +98,10 @@ REPORT_MAP = bytes([
 
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_BACK, BTN_FWD = 1, 2, 4, 8, 16
 
+# Bluetooth address of the paired phone, saved after it first subscribes.
+PHONE_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                          "edgehop", "phone")
+
 
 def log(msg):
     # \r so lines start at column 0 while the terminal is in cbreak mode.
@@ -344,8 +348,10 @@ class Agent(dbus.service.Object):
 # Controller: state, input handling, report sending
 # --------------------------------------------------------------------------
 HELP = """
-Keys (terminal must be focused):
-  Tab        switch DESK <-> PHONE   (DESK = connected but idle, use phone by touch)
+Push the cursor off the screen edge towards the phone to control it; push
+back past the phone's edge to return. Keys (terminal must be focused):
+  e          edge hand-off on/off
+  Tab        switch DESK <-> PHONE by hand (DESK = connected but idle)
   arrows/WASD move cursor            space  left click     h  hold/release left (drag)
   r          right click (= Back)    m      middle click   k / j  scroll up / down
   + / -      speed up / down         g      use the real mouse (grab) on/off
@@ -378,20 +384,104 @@ class Controller:
         self.tty_state = None
         self.adv = None
         self.app = None
+        self.edge = None  # EdgeHop, when screen-edge hand-off is on
 
     # ---- status -------------------------------------------------------
     def status(self):
         link = "phone connected" if self.report.notifying else "waiting for phone"
         mode = "PHONE" if self.phone_mode else "DESK"
         grab = " | real mouse" if self.grabbed else ""
-        log(f"[{link}] mode={mode} speed={self.speed:.2f}{grab}")
+        if self.edge is None:
+            edge = "off"
+        else:
+            edge = f"{self.edge.edge} edge" if self.edge.enabled else "off"
+        log(f"[{link}] mode={mode} edge={edge} speed={self.speed:.2f}{grab}")
+
+    # ---- edge hand-off callbacks (from EdgeHop) ------------------------
+    def edge_enter(self, direction):
+        self.set_phone_mode(True, quiet=True)
+        if not self.phone_mode:
+            return
+        self.dx = self.dy = 0
+        # Pin the phone cursor against the edge we came in through, so the
+        # laptop knows where it is (Android has no "move to x,y" for mice).
+        for _ in range(8):
+            self.send(-direction[0] * 4000, -direction[1] * 4000)
+        log("-> phone")
+
+    def edge_motion(self, dx, dy):
+        self.dx += dx
+        self.dy += dy
+
+    def edge_button(self, bit, pressed):
+        self.set_buttons(self.buttons | bit if pressed else self.buttons & ~bit)
+
+    def edge_wheel(self, wheel, pan):
+        self.wheel += wheel
+        self.pan += pan
+
+    def edge_leave(self):
+        if self.phone_mode:
+            self.set_phone_mode(False, quiet=True)
+            log("<- laptop")
+
+    # ---- knowing which device is the phone ----------------------------
+    def saved_phone(self):
+        try:
+            with open(PHONE_FILE) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+
+    def connected_phones(self):
+        """Paired, connected devices that are (probably) our phone."""
+        saved = self.saved_phone()
+        om = dbus.Interface(self.bus.get_object(BLUEZ, "/"), OM_IFACE)
+        for path, ifaces in om.GetManagedObjects().items():
+            d = ifaces.get(DEVICE_IFACE)
+            if not d or not d.get("Paired") or not d.get("Connected"):
+                continue
+            if not str(path).startswith(self.adapter_path + "/"):
+                continue
+            if saved:
+                if str(d.get("Address", "")) != saved:
+                    continue
+            elif str(d.get("Icon", "")).startswith(("audio", "input", "video")):
+                continue  # headphones, speakers, keyboards...
+            yield path, d
+
+    def remember_phone(self):
+        if self.saved_phone():
+            return
+        phones = list(self.connected_phones())
+        if len(phones) == 1:
+            os.makedirs(os.path.dirname(PHONE_FILE), exist_ok=True)
+            with open(PHONE_FILE, "w") as f:
+                f.write(str(phones[0][1].get("Address", "")) + "\n")
+
+    def reset_phone_link(self, why):
+        """Drop the phone's link so it reconnects to the current mouse service.
+        Otherwise a phone that stayed connected across a restart keeps its old
+        subscription and never subscribes to the new one."""
+        for path, d in list(self.connected_phones()):
+            try:
+                dbus.Interface(self.bus.get_object(BLUEZ, path), DEVICE_IFACE).Disconnect()
+                log(f"{why}: dropped link to {d.get('Alias', path)}.")
+            except dbus.DBusException:
+                pass
 
     def on_notify_change(self, on):
         if on:
             log("Phone subscribed to mouse reports - ready.")
+            try:
+                self.remember_phone()
+            except (dbus.DBusException, OSError):
+                pass
         else:
             log("Phone stopped listening (disconnected?).")
             self.set_phone_mode(False, quiet=True)
+        if self.edge:
+            self.edge.sync()
         self.status()
 
     def on_device_props(self, interface, changed, invalidated, path=None):
@@ -478,6 +568,8 @@ class Controller:
             self.wheel = self.pan = 0
             if self.grabbed:
                 self.release_mouse()
+            if self.edge and self.edge.captured:
+                self.edge.release()
         if not quiet:
             self.status()
 
@@ -597,6 +689,12 @@ class Controller:
         if k == "\t":
             self.set_phone_mode(not self.phone_mode)
             return
+        if k == "e":
+            if self.edge:
+                self.edge.toggle()
+            else:
+                log("Edge hand-off is off (started with --edge off).")
+            return
         if k == "g":
             if self.grabbed:
                 self.release_mouse()
@@ -654,6 +752,7 @@ class Controller:
         self.adapter.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
         self.old_pairable = bool(self.adapter.Get(ADAPTER_IFACE, "Pairable"))
         self.adapter.Set(ADAPTER_IFACE, "Pairable", dbus.Boolean(True))
+        self.reset_phone_link("Fresh start")
 
         self.agent = Agent(self.bus, self)
         agent_mgr = dbus.Interface(self.bus.get_object(BLUEZ, "/org/bluez"), AGENT_MANAGER_IFACE)
@@ -697,7 +796,13 @@ class Controller:
     def stop(self):
         if self.tty_state:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.tty_state)
+        if self.edge:
+            self.edge.close()
         self.release_mouse()
+        try:
+            self.reset_phone_link("Shutting down")
+        except dbus.DBusException:
+            pass
         for call in (
             lambda: dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
                 .UnregisterAdvertisement(ADV_PATH),
@@ -725,7 +830,16 @@ def find_adapter(bus):
 def main():
     ap = argparse.ArgumentParser(description="Use this laptop as a Bluetooth mouse for a phone.")
     ap.add_argument("--mouse", help="evdev device of the real mouse, e.g. /dev/input/event5")
+    ap.add_argument("--edge", choices=["right", "left", "top", "bottom", "off"], default="right",
+                    help="screen edge the phone sits beyond (default: right)")
+    ap.add_argument("--phone-size", default="1080x2340",
+                    help="phone cursor travel as WIDTHxHEIGHT in mouse units, used to know "
+                         "when you've come back across the phone (default: 1080x2340)")
     args = ap.parse_args()
+    try:
+        phone_w, phone_h = (int(v) for v in args.phone_size.lower().split("x"))
+    except ValueError:
+        sys.exit("--phone-size must look like 1080x2340")
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -741,6 +855,14 @@ def main():
         ctl.start()
         log(HELP)
         log("On the phone: Settings > Connections > Bluetooth > scan, tap 'Laptop Mouse'.")
+        if args.edge != "off":
+            try:
+                from .edge import EdgeHop
+            except ImportError:
+                from edge import EdgeHop  # run as a plain script
+            extent = phone_w if args.edge in ("left", "right") else phone_h
+            ctl.edge = EdgeHop(ctl, args.edge, extent, log)
+            ctl.edge.start()
         ctl.status()
         ctl.loop.run()
     finally:

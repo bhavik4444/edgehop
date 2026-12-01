@@ -1,0 +1,381 @@
+"""
+Screen-edge hand-off: push the cursor off one edge of the screen and it
+continues on the phone; push it back and it returns to the laptop.
+
+Uses the xdg-desktop-portal InputCapture portal (GNOME 45+, KDE 6.1+):
+we ask the compositor for a "pointer barrier" along one outer edge of the
+desktop. When the cursor hits it, the compositor stops moving its own
+cursor and streams the pointer input to us over libei instead, so nothing
+on the laptop sees those clicks. No fake monitor, no display settings, and
+no window can ever end up "on the phone".
+
+libei has no Python bindings packaged on Ubuntu, so it is called via ctypes.
+"""
+import ctypes
+import os
+
+import dbus
+from gi.repository import GLib
+
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+IC_IFACE = "org.freedesktop.portal.InputCapture"
+REQUEST_IFACE = "org.freedesktop.portal.Request"
+SESSION_IFACE = "org.freedesktop.portal.Session"
+PORTAL_CAP_POINTER = 2  # capture pointer only; the keyboard stays on the laptop
+
+# libei event types / capabilities (libei 1.x ABI)
+EI_EVENT_DISCONNECT = 2
+EI_EVENT_SEAT_ADDED = 3
+EI_EVENT_POINTER_MOTION = 300
+EI_EVENT_BUTTON_BUTTON = 500
+EI_EVENT_SCROLL_DELTA = 600
+EI_EVENT_SCROLL_DISCRETE = 603
+EI_CAP_POINTER = 1 << 0
+EI_CAP_SCROLL = 1 << 4
+EI_CAP_BUTTON = 1 << 5
+
+# Linux input button codes -> bit in our HID report
+LINUX_BUTTONS = {0x110: 1, 0x111: 2, 0x112: 4, 0x113: 8, 0x114: 16}
+
+# Direction pointing from the laptop screen towards the phone.
+EDGES = {"right": (1, 0), "left": (-1, 0), "top": (0, -1), "bottom": (0, 1)}
+
+RETURN_MARGIN = 40  # how far past the phone's edge you push to come back
+
+
+class LibEI:
+    """Minimal libei receiver: binds pointer/button/scroll and reports events."""
+
+    def __init__(self, fd, handler):
+        lib = ctypes.CDLL("libei.so.1")
+        vp = ctypes.c_void_p
+        lib.ei_new_receiver.restype = vp
+        lib.ei_new_receiver.argtypes = [vp]
+        lib.ei_configure_name.argtypes = [vp, ctypes.c_char_p]
+        lib.ei_setup_backend_fd.restype = ctypes.c_int
+        lib.ei_setup_backend_fd.argtypes = [vp, ctypes.c_int]
+        lib.ei_get_fd.restype = ctypes.c_int
+        lib.ei_get_fd.argtypes = [vp]
+        lib.ei_dispatch.argtypes = [vp]
+        lib.ei_get_event.restype = vp
+        lib.ei_get_event.argtypes = [vp]
+        lib.ei_event_get_type.restype = ctypes.c_int
+        lib.ei_event_get_type.argtypes = [vp]
+        lib.ei_event_get_seat.restype = vp
+        lib.ei_event_get_seat.argtypes = [vp]
+        for name in ("ei_event_pointer_get_dx", "ei_event_pointer_get_dy",
+                     "ei_event_scroll_get_dx", "ei_event_scroll_get_dy"):
+            getattr(lib, name).restype = ctypes.c_double
+            getattr(lib, name).argtypes = [vp]
+        for name in ("ei_event_scroll_get_discrete_dx", "ei_event_scroll_get_discrete_dy"):
+            getattr(lib, name).restype = ctypes.c_int32
+            getattr(lib, name).argtypes = [vp]
+        lib.ei_event_button_get_button.restype = ctypes.c_uint32
+        lib.ei_event_button_get_button.argtypes = [vp]
+        lib.ei_event_button_get_is_press.restype = ctypes.c_bool
+        lib.ei_event_button_get_is_press.argtypes = [vp]
+        lib.ei_event_unref.restype = vp
+        lib.ei_event_unref.argtypes = [vp]
+        lib.ei_unref.restype = vp
+        lib.ei_unref.argtypes = [vp]
+        # ei_seat_bind_capabilities is variadic: no argtypes.
+        self.lib = lib
+        self.handler = handler
+
+        self.ctx = lib.ei_new_receiver(None)
+        lib.ei_configure_name(self.ctx, b"edgehop")
+        rc = lib.ei_setup_backend_fd(self.ctx, fd)
+        if rc != 0:
+            raise OSError(-rc, "libei: connecting to the compositor failed")
+        self.watch = GLib.io_add_watch(lib.ei_get_fd(self.ctx),
+                                       GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self._ready)
+
+    def _ready(self, fd, cond):
+        lib = self.lib
+        lib.ei_dispatch(self.ctx)
+        alive = True
+        while True:
+            ev = lib.ei_get_event(self.ctx)
+            if not ev:
+                break
+            t = lib.ei_event_get_type(ev)
+            if t == EI_EVENT_SEAT_ADDED:
+                seat = lib.ei_event_get_seat(ev)
+                lib.ei_seat_bind_capabilities(
+                    ctypes.c_void_p(seat), ctypes.c_int(EI_CAP_POINTER),
+                    ctypes.c_int(EI_CAP_BUTTON), ctypes.c_int(EI_CAP_SCROLL), None)
+            elif t == EI_EVENT_POINTER_MOTION:
+                self.handler("motion", lib.ei_event_pointer_get_dx(ev),
+                             lib.ei_event_pointer_get_dy(ev))
+            elif t == EI_EVENT_BUTTON_BUTTON:
+                self.handler("button", lib.ei_event_button_get_button(ev),
+                             lib.ei_event_button_get_is_press(ev))
+            elif t == EI_EVENT_SCROLL_DISCRETE:
+                self.handler("wheel", lib.ei_event_scroll_get_discrete_dx(ev) / 120.0,
+                             lib.ei_event_scroll_get_discrete_dy(ev) / 120.0)
+            elif t == EI_EVENT_SCROLL_DELTA:
+                self.handler("scroll", lib.ei_event_scroll_get_dx(ev),
+                             lib.ei_event_scroll_get_dy(ev))
+            elif t == EI_EVENT_DISCONNECT:
+                alive = False
+                self.handler("disconnect", 0, 0)
+            lib.ei_event_unref(ev)
+        if not alive or cond & (GLib.IO_HUP | GLib.IO_ERR):
+            self.watch = None
+            return False
+        return True
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = None
+        if self.ctx:
+            self.lib.ei_unref(self.ctx)
+            self.ctx = None
+
+
+class EdgeHop:
+    """Owns the InputCapture session and turns captured input into phone input."""
+
+    def __init__(self, ctl, edge, extent, log):
+        self.ctl = ctl
+        self.edge = edge
+        self.dir = EDGES[edge]
+        self.extent = extent  # phone size along the crossing axis, in report units
+        self.log = log
+
+        self.bus = dbus.SessionBus()
+        self.portal = self.bus.get_object(PORTAL_BUS, PORTAL_PATH)
+        self.ic = dbus.Interface(self.portal, IC_IFACE)
+        self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
+        self.n_tokens = 0
+
+        self.session = None
+        self.ei = None
+        self.wanted = True       # user wants edge hand-off on
+        self.enabled = False     # portal session currently enabled
+        self.barrier_ready = False
+        self.captured = False
+        self.activation_id = None
+        self.entry = (0.0, 0.0)
+        self.zone = None         # (w, h, x, y) of the zone the barrier sits on
+        self.depth = 0.0
+        self.scroll_acc = 0.0
+
+        for sig, fn in (("Activated", self._on_activated), ("Deactivated", self._on_deactivated),
+                        ("Disabled", self._on_disabled), ("ZonesChanged", self._on_zones_changed)):
+            self.bus.add_signal_receiver(fn, signal_name=sig, dbus_interface=IC_IFACE, path=PORTAL_PATH)
+
+    # ---- portal plumbing ---------------------------------------------
+    def _request(self, call, callback, what):
+        """Run a portal call that answers through a Request object."""
+        self.n_tokens += 1
+        token = f"edgehop{os.getpid()}_{self.n_tokens}"
+        path = f"{PORTAL_PATH}/request/{self.sender}/{token}"
+        match = None
+
+        def on_response(code, results):
+            match.remove()
+            if code != 0:
+                self.log(f"Edge hand-off: {what} was {'cancelled' if code == 1 else 'refused'}.")
+                return
+            callback(results)
+
+        match = self.bus.add_signal_receiver(on_response, signal_name="Response",
+                                             dbus_interface=REQUEST_IFACE, path=path)
+        try:
+            call(dbus.Dictionary({"handle_token": token}, signature="sv"))
+        except dbus.DBusException as e:
+            match.remove()
+            self.log(f"Edge hand-off: {what} failed: {e.get_dbus_message()}")
+
+    def start(self):
+        def created(results):
+            self.session = str(results["session_handle"])
+            try:
+                fd = self.ic.ConnectToEIS(self.session, dbus.Dictionary({}, signature="sv"))
+                self.ei = LibEI(fd.take(), self._on_input)
+            except (dbus.DBusException, OSError) as e:
+                self.log(f"Edge hand-off: input connection failed: {e}")
+                return
+            self._setup_barrier()
+
+        def call(opts):
+            opts["session_handle_token"] = f"edgehop{os.getpid()}"
+            opts["capabilities"] = dbus.UInt32(PORTAL_CAP_POINTER)
+            self.ic.CreateSession("", opts)
+
+        self.log("Edge hand-off: asking GNOME for permission (allow it in the dialog if one appears)...")
+        self._request(call, created, "permission request")
+
+    def _setup_barrier(self):
+        def got_zones(results):
+            zones = [tuple(int(v) for v in z) for z in results["zones"]]  # (w, h, x, y)
+            zone_set = results["zone_set"]
+            if not zones:
+                self.log("Edge hand-off: compositor reported no screens.")
+                return
+            dx, dy = self.dir
+            if dx > 0:
+                z = max(zones, key=lambda z: z[2] + z[0])
+                barrier = (z[2] + z[0], z[3], z[2] + z[0], z[3] + z[1] - 1)
+            elif dx < 0:
+                z = min(zones, key=lambda z: z[2])
+                barrier = (z[2], z[3], z[2], z[3] + z[1] - 1)
+            elif dy < 0:
+                z = min(zones, key=lambda z: z[3])
+                barrier = (z[2], z[3], z[2] + z[0] - 1, z[3])
+            else:
+                z = max(zones, key=lambda z: z[3] + z[1])
+                barrier = (z[2], z[3] + z[1], z[2] + z[0] - 1, z[3] + z[1])
+            self.zone = z
+            screens = ", ".join(f"{w}x{h}@{x},{y}" for w, h, x, y in zones)
+            self.log(f"Edge hand-off: screens [{screens}] - phone is off the {self.edge} edge.")
+
+            def barriers_set(res):
+                if list(res.get("failed_barriers", [])):
+                    self.log("Edge hand-off: GNOME rejected the edge barrier.")
+                    return
+                self.barrier_ready = True
+                self.sync()
+
+            def call_barriers(opts):
+                b = dbus.Dictionary({
+                    "barrier_id": dbus.UInt32(1),
+                    "position": dbus.Struct(barrier, signature="iiii"),
+                }, signature="sv")
+                self.ic.SetPointerBarriers(self.session, opts,
+                                           dbus.Array([b], signature="a{sv}"), zone_set)
+
+            self._request(call_barriers, barriers_set, "setting the edge")
+
+        self._request(lambda opts: self.ic.GetZones(self.session, opts), got_zones, "reading screens")
+
+    def sync(self):
+        """Arm the edge only while hand-off is wanted AND the phone is connected,
+        so the edge behaves completely normally the rest of the time."""
+        if not self.session or not self.barrier_ready:
+            return
+        want = self.wanted and bool(self.ctl.report.notifying)
+        if want and not self.enabled:
+            try:
+                self.ic.Enable(self.session, dbus.Dictionary({}, signature="sv"))
+                self.enabled = True
+            except dbus.DBusException as e:
+                self.log(f"Edge hand-off: enable failed: {e.get_dbus_message()}")
+        elif not want and self.enabled:
+            if self.captured:
+                self.release()
+            try:
+                self.ic.Disable(self.session, dbus.Dictionary({}, signature="sv"))
+            except dbus.DBusException:
+                pass
+            self.enabled = False
+
+    def toggle(self):
+        if not self.session:
+            self.log("Edge hand-off isn't set up (no permission?).")
+            return
+        self.wanted = not self.wanted
+        self.sync()
+        self.ctl.status()
+
+    def close(self):
+        if self.captured:
+            self.release()
+        if self.session:
+            try:
+                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close()
+            except dbus.DBusException:
+                pass
+            self.session = None
+        if self.ei:
+            self.ei.close()
+            self.ei = None
+
+    # ---- capture lifecycle --------------------------------------------
+    def _on_activated(self, session, opts):
+        if str(session) != self.session:
+            return
+        self.activation_id = int(opts.get("activation_id", 0))
+        pos = opts.get("cursor_position")
+        self.entry = (float(pos[0]), float(pos[1])) if pos is not None else (0.0, 0.0)
+        if not self.ctl.report.notifying:  # shouldn't happen: edge is off without a phone
+            self.captured = True
+            self.release()
+            return
+        self.captured = True
+        self.depth = 0.0
+        self.scroll_acc = 0.0
+        self.ctl.edge_enter(self.dir)
+
+    def _on_deactivated(self, session, opts):
+        if str(session) != self.session:
+            return
+        if self.captured:  # ended by the compositor rather than by us
+            self.captured = False
+            self.ctl.edge_leave()
+
+    def _on_disabled(self, session, opts):
+        if str(session) != self.session:
+            return
+        self.enabled = False
+        self.barrier_ready = False
+        if self.captured:
+            self.captured = False
+            self.ctl.edge_leave()
+        if self.wanted:  # e.g. after a screen change: set the barrier up again
+            GLib.timeout_add(500, lambda: (self._setup_barrier(), False)[1])
+
+    def _on_zones_changed(self, session, opts):
+        if str(session) == self.session and self.wanted:
+            self._setup_barrier()
+
+    def release(self):
+        """Give the pointer back to the laptop, just inside the edge it left from."""
+        if not self.captured:
+            return
+        self.captured = False
+        dx, dy = self.dir
+        x, y = self.entry
+        x -= dx * 2
+        y -= dy * 2
+        try:
+            self.ic.Release(self.session, dbus.Dictionary({
+                "activation_id": dbus.UInt32(self.activation_id or 0),
+                "cursor_position": dbus.Struct((float(x), float(y)), signature="dd"),
+            }, signature="sv"))
+        except dbus.DBusException as e:
+            self.log(f"Edge hand-off: release failed: {e.get_dbus_message()}")
+        self.ctl.edge_leave()
+
+    # ---- captured input -------------------------------------------------
+    def _on_input(self, kind, a, b):
+        if kind == "disconnect":
+            self.log("Edge hand-off: compositor closed the input connection.")
+            if self.captured:
+                self.release()
+            return
+        if not self.captured:
+            return
+        if kind == "motion":
+            mx, my = a * self.ctl.speed, b * self.ctl.speed
+            self.ctl.edge_motion(mx, my)
+            # Track how far "into" the phone we are, to know when to come back.
+            dx, dy = self.dir
+            self.depth = min(self.depth + mx * dx + my * dy, self.extent)
+            if self.depth < -RETURN_MARGIN:
+                self.release()
+        elif kind == "button":
+            bit = LINUX_BUTTONS.get(int(a))
+            if bit:
+                self.ctl.edge_button(bit, bool(b))
+        elif kind == "wheel":
+            self.ctl.edge_wheel(-b, a)  # libei: +dy = down; HID wheel: + = up
+        elif kind == "scroll":  # smooth scrolling (touchpad): ~15 px per notch
+            self.scroll_acc += b
+            notches = int(self.scroll_acc / 15)
+            if notches:
+                self.scroll_acc -= notches * 15
+                self.ctl.edge_wheel(-notches, 0)
