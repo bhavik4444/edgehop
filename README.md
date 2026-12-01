@@ -43,7 +43,13 @@ Move your mouse off the edge of your laptop screen and it hops onto your phone.
 
 No root is needed to run it.
 
-> **Note on uv / virtualenvs:** `dbus-python` and PyGObject are much easier to get from the distro than from PyPI, where they have to be compiled against system libraries. For now, run the script with the system `python3`.
+> **Note on uv / virtualenvs:** `dbus-python` and PyGObject are much easier to get from the distro than from PyPI, where they have to be compiled against system libraries. Run the script with the system `python3`, or use uv with a venv that can see the distro packages:
+>
+> ```bash
+> uv venv --python /usr/bin/python3 --system-site-packages --prompt edgehop
+> uv sync
+> uv run edgehop
+> ```
 
 ## Usage
 
