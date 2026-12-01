@@ -41,7 +41,35 @@ LINUX_BUTTONS = {0x110: 1, 0x111: 2, 0x112: 4, 0x113: 8, 0x114: 16}
 # Direction pointing from the laptop screen towards the phone.
 EDGES = {"right": (1, 0), "left": (-1, 0), "top": (0, -1), "bottom": (0, 1)}
 
-RETURN_MARGIN = 40  # how far past the phone's edge you push to come back
+# App ID registered with the portal; matches packaging/<APP_ID>.desktop.
+APP_ID = "io.github.bhavik4444.edgehop"
+
+# Portal restore token, so GNOME remembers the input-capture permission.
+TOKEN_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                          "edgehop", "portal-token")
+
+
+def _load_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _save_token(token):
+    try:
+        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+        with open(TOKEN_FILE, "w") as f:
+            f.write(token + "\n")
+        os.chmod(TOKEN_FILE, 0o600)
+    except OSError:
+        pass
+
+
+# How far past the phone's edge you push to come back (raw mouse counts):
+# enough that a quick flick at the edge doesn't bounce you back by accident.
+RETURN_MARGIN = 150
 
 
 class LibEI:
@@ -146,12 +174,14 @@ class EdgeHop:
         self.log = log
 
         self.bus = dbus.SessionBus()
+        self._register_app_id()
         self.portal = self.bus.get_object(PORTAL_BUS, PORTAL_PATH)
         self.ic = dbus.Interface(self.portal, IC_IFACE)
         self.sender = self.bus.get_unique_name()[1:].replace(".", "_")
         self.n_tokens = 0
 
         self.session = None
+        self.started = False     # permission asked (once per run, on first phone connect)
         self.ei = None
         self.wanted = True       # user wants edge hand-off on
         self.enabled = False     # portal session currently enabled
@@ -160,12 +190,26 @@ class EdgeHop:
         self.activation_id = None
         self.entry = (0.0, 0.0)
         self.zone = None         # (w, h, x, y) of the zone the barrier sits on
-        self.depth = 0.0
+        self.depth = 0.0         # estimated distance into the phone (clamped)
+        self.travel = 0.0        # same, unclamped (for calibration)
         self.scroll_acc = 0.0
 
         for sig, fn in (("Activated", self._on_activated), ("Deactivated", self._on_deactivated),
                         ("Disabled", self._on_disabled), ("ZonesChanged", self._on_zones_changed)):
             self.bus.add_signal_receiver(fn, signal_name=sig, dbus_interface=IC_IFACE, path=PORTAL_PATH)
+
+    def _register_app_id(self):
+        """Tell the portal who we are. Without an app ID GNOME shows "An
+        application wants to capture input" and can't remember the answer.
+        Must happen before any other portal call on this connection, and
+        needs the matching .desktop file (install.sh puts it in place)."""
+        try:
+            reg = dbus.Interface(self.bus.get_object(PORTAL_BUS, PORTAL_PATH),
+                                 "org.freedesktop.host.portal.Registry")
+            reg.Register(APP_ID, dbus.Dictionary({}, signature="sv"))
+        except dbus.DBusException as e:
+            self.log(f"Edge hand-off: couldn't register app ID ({e.get_dbus_message()}); "
+                     "GNOME will ask for permission every time.")
 
     # ---- portal plumbing ---------------------------------------------
     def _request(self, call, callback, what):
@@ -191,23 +235,67 @@ class EdgeHop:
             self.log(f"Edge hand-off: {what} failed: {e.get_dbus_message()}")
 
     def start(self):
+        """Open the capture session. Uses the newer CreateSession2 + Start API
+        when the portal has it, because that one can *remember* the permission:
+        GNOME's dialog offers to remember it and hands us a restore token, so
+        later starts don't ask again. Falls back to the old CreateSession."""
+        if self.started:
+            return
+        self.started = True
+        self.log("Edge hand-off: asking GNOME for permission to use the screen edge...")
+        try:
+            res = self.ic.CreateSession2(dbus.Dictionary(
+                {"session_handle_token": f"edgehop{os.getpid()}"}, signature="sv"))
+        except dbus.DBusException as e:
+            if "UnknownMethod" not in (e.get_dbus_name() or ""):
+                self.log(f"Edge hand-off: session failed: {e.get_dbus_message()}")
+                return
+            # Older portal (e.g. GNOME 50): permission can't be remembered,
+            # so GNOME asks once per edgehop run.
+            self._start_legacy()
+            return
+        self.session = str(res["session_handle"])
+
+        def started(results):
+            token = results.get("restore_token")
+            if token:
+                _save_token(str(token))
+                self.log("Edge hand-off: permission remembered.")
+            else:
+                self.log("Edge hand-off: allowed for this run only "
+                         f"(portal returned {sorted(str(k) for k in results.keys())}).")
+            self._connect_eis()
+
+        def call(opts):
+            opts["capabilities"] = dbus.UInt32(PORTAL_CAP_POINTER)
+            opts["persist_mode"] = dbus.UInt32(2)  # remember until revoked
+            token = _load_token()
+            if token:
+                opts["restore_token"] = token
+            self.ic.Start(self.session, "", opts)
+
+        self._request(call, started, "permission request")
+
+    def _start_legacy(self):
         def created(results):
             self.session = str(results["session_handle"])
-            try:
-                fd = self.ic.ConnectToEIS(self.session, dbus.Dictionary({}, signature="sv"))
-                self.ei = LibEI(fd.take(), self._on_input)
-            except (dbus.DBusException, OSError) as e:
-                self.log(f"Edge hand-off: input connection failed: {e}")
-                return
-            self._setup_barrier()
+            self._connect_eis()
 
         def call(opts):
             opts["session_handle_token"] = f"edgehop{os.getpid()}"
             opts["capabilities"] = dbus.UInt32(PORTAL_CAP_POINTER)
             self.ic.CreateSession("", opts)
 
-        self.log("Edge hand-off: asking GNOME for permission (allow it in the dialog if one appears)...")
         self._request(call, created, "permission request")
+
+    def _connect_eis(self):
+        try:
+            fd = self.ic.ConnectToEIS(self.session, dbus.Dictionary({}, signature="sv"))
+            self.ei = LibEI(fd.take(), self._on_input)
+        except (dbus.DBusException, OSError) as e:
+            self.log(f"Edge hand-off: input connection failed: {e}")
+            return
+        self._setup_barrier()
 
     def _setup_barrier(self):
         def got_zones(results):
@@ -273,9 +361,34 @@ class EdgeHop:
                 pass
             self.enabled = False
 
+    def set_side(self, side):
+        """Move the hand-off to another screen edge."""
+        if side == self.edge or side not in EDGES:
+            return
+        if self.captured:
+            self.release()
+        if self.enabled:
+            try:
+                self.ic.Disable(self.session, dbus.Dictionary({}, signature="sv"))
+            except dbus.DBusException:
+                pass
+            self.enabled = False
+        self.edge = side
+        self.dir = EDGES[side]
+        self.barrier_ready = False
+        if self.session:
+            self._setup_barrier()
+
     def toggle(self):
         if not self.session:
-            self.log("Edge hand-off isn't set up (no permission?).")
+            # Permission not granted yet (or the dialog was cancelled):
+            # switching on asks again once the phone is connected.
+            self.wanted = not self.wanted
+            if self.wanted:
+                self.started = False
+                if self.ctl.phone_ready():
+                    self.start()
+            self.ctl.status()
             return
         self.wanted = not self.wanted
         self.sync()
@@ -307,6 +420,7 @@ class EdgeHop:
             return
         self.captured = True
         self.depth = 0.0
+        self.travel = 0.0
         self.scroll_acc = 0.0
         self.ctl.edge_enter(self.dir)
 
@@ -351,7 +465,25 @@ class EdgeHop:
         self.ctl.edge_leave()
 
     # ---- captured input -------------------------------------------------
-    def _on_input(self, kind, a, b):
+    def feed(self, kind, a, b):
+        """Input from the raw USB mouse (evdev), same kinds as libei's."""
+        self._on_input(kind, a, b, source="raw")
+
+    def calibrate(self):
+        """Call with the phone cursor resting at the far side of the phone:
+        the distance travelled since entering is the phone's size."""
+        if not self.captured:
+            self.log("Calibrate: move onto the phone first, then to its far edge, then press c.")
+            return None
+        if self.travel < 100:
+            self.log("Calibrate: move the cursor all the way across the phone first.")
+            return None
+        self.extent = self.travel
+        self.depth = min(self.depth, self.extent)
+        self.log(f"Calibrated: phone is {self.extent:.0f} units across (saved).")
+        return self.extent
+
+    def _on_input(self, kind, a, b, source="libei"):
         if kind == "disconnect":
             self.log("Edge hand-off: compositor closed the input connection.")
             if self.captured:
@@ -359,13 +491,20 @@ class EdgeHop:
             return
         if not self.captured:
             return
+        if source == "libei" and self.ctl.raw_dev is not None:
+            return  # the raw USB mouse is the source; libei just keeps the capture alive
         if kind == "motion":
             mx, my = a * self.ctl.speed, b * self.ctl.speed
             self.ctl.edge_motion(mx, my)
             # Track how far "into" the phone we are, to know when to come back.
+            # The phone cursor can't go past its far edge, hence the clamp.
             dx, dy = self.dir
-            self.depth = min(self.depth + mx * dx + my * dy, self.extent)
-            if self.depth < -RETURN_MARGIN:
+            step = mx * dx + my * dy
+            self.travel += step
+            self.depth = min(self.depth + step, self.extent)
+            # Back past the entry edge -> laptop. Not while a button is held
+            # (dragging something on the phone).
+            if self.depth < -RETURN_MARGIN and not self.ctl.buttons:
                 self.release()
         elif kind == "button":
             bit = LINUX_BUTTONS.get(int(a))

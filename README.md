@@ -4,7 +4,7 @@ Move your mouse off the edge of your laptop screen and it hops onto your phone.
 
 `edgehop` turns a Linux laptop into a **Bluetooth LE mouse** for an Android phone. The phone sees an ordinary Bluetooth mouse and shows its own native mouse cursor, the same one you get by plugging a USB mouse in with an OTG adapter.
 
-Push the cursor off one edge of your screen and it carries on across the phone. Push it back past the phone's edge and it returns to the laptop. There's no fake monitor and no display-settings change, and no window can ever end up "on the phone". Only the cursor crosses over.
+Push the cursor off one edge of your screens and it carries on across the phone. Push it back past the phone's edge and it returns to the laptop. There's no fake monitor and no display-settings change, and no window can ever end up "on the phone". Only the cursor crosses over.
 
 > **Status: early prototype.** It is being built on Ubuntu 26.04 (GNOME 50, Wayland) with BlueZ 5.85 and a Samsung Galaxy S25 Ultra.
 
@@ -12,162 +12,168 @@ Push the cursor off one edge of your screen and it carries on across the phone. 
 
 ## Features
 
-- **Edge hand-off.** Push the cursor off a chosen screen edge (right by default) and the mouse moves to the phone: motion, clicks, the scroll wheel and the side buttons. Push back past the phone's edge to return. Laptop apps never receive the clicks meant for the phone.
-- Shows up on the phone as a normal Bluetooth mouse named **Laptop Mouse**, using the standard BLE HID-over-GATT profile. Nothing needs to be installed on the phone.
-- **You pair once.** After that, the phone reconnects by itself whenever the program is running.
-- **Always connected, never in the way.** While the cursor is on the laptop nothing is sent, so you use the phone normally by touch. The screen edge only hands off to the phone while the phone is actually connected. The rest of the time it behaves completely normally.
-- Manual controls too: **Tab** switches to the phone from the keyboard, and **`g`** grabs your USB mouse for the phone.
-- Only a mouse is exposed, not a keyboard, so the phone's on-screen keyboard keeps working while it's connected.
+- **Edge hand-off.** Push the cursor off a chosen screen edge and the mouse moves to the phone: motion, clicks, the scroll wheel and the side buttons. Push back past the phone's edge to return. Laptop apps never receive the clicks meant for the phone.
+- **Feels like a USB cable.** While the cursor is on the phone, edgehop sends your mouse's **raw** movement, with no GNOME acceleration. That's exactly what the phone would get if the mouse were plugged in.
+- **Runs like an app.** Start it from the app grid. It runs in the background with a **top-bar icon** to control everything, and **Quit** turns it off completely. No terminal.
+- **Pair once.** After that the phone reconnects whenever edgehop is running. On the phone, **Laptop Mouse** sits in the Bluetooth list: tap it to connect or disconnect.
+- **Never in the way.** While the cursor is on the laptop nothing is sent, so you use the phone normally by touch. The screen edge only hands off while the phone is connected. The rest of the time it behaves completely normally.
+- Only a mouse is exposed, not a keyboard, so the phone's on-screen keyboard keeps working.
 - The rest of the laptop's Bluetooth keeps working normally: headphones, speakers and so on.
-- Pairing uses number comparison. The terminal and the phone show the same 6-digit code, and you confirm in both places.
+- **Light.** It uses about 0% CPU while idle and roughly 60 MB of memory.
 
 ## Requirements
 
-- Linux with **BlueZ 5.50+**, since it uses BlueZ's GATT server and LE advertising D-Bus APIs.
-- A Bluetooth adapter that supports the **peripheral** role. Check with:
+- Linux with **BlueZ 5.50+**, and a Bluetooth adapter that supports the **peripheral** role:
   ```bash
-  bluetoothctl show | grep -i roles
+  bluetoothctl show | grep -i roles     # needs "peripheral" (and "central" to keep other devices working)
   ```
-  You need to see `Roles: peripheral`. To keep using your other Bluetooth devices on the laptop at the same time, `Roles: central` should be listed too.
-- For edge hand-off: a Wayland desktop with the **InputCapture portal**, such as GNOME 45+ or KDE Plasma 6.1+, plus **libei**. Ubuntu 24.04+ ships both (`libei1`). Check with:
+- For edge hand-off: a Wayland desktop with the **InputCapture portal**, such as GNOME 45+ or KDE Plasma 6.1+, plus **libei**. Ubuntu 24.04+ ships both. Check with:
   ```bash
   busctl --user get-property org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop org.freedesktop.portal.InputCapture version
   ```
-  Without the portal, everything except edge hand-off still works (run with `--edge off`).
-- Python 3 with these system packages:
-  - `python3-dbus` (dbus-python)
-  - `python3-gi` (PyGObject / GLib)
-  - `python3-evdev`, only needed for the `g` mouse grab
-
-  On Ubuntu/Debian:
+- System packages (Ubuntu/Debian):
   ```bash
-  sudo apt install python3-dbus python3-gi python3-evdev libei1
+  sudo apt install python3-dbus python3-gi python3-evdev libei1 gir1.2-ayatanaappindicator3-0.1
   ```
-- For the `g` mouse grab: read access to `/dev/input/event*`. Being in the `input` group is enough:
+  The last package is for the top-bar icon. Ubuntu's built-in "AppIndicator" GNOME extension displays it.
+- Read access to your USB mouse (`/dev/input/event*`) for raw input. Being in the `input` group is enough:
   ```bash
   sudo usermod -aG input $USER   # then log out and back in
   ```
 - An Android phone. Android has supported BLE mice since 5.0.
 
-No root is needed to run it.
+### Recommended: faster Bluetooth for less lag
 
-> **Note on uv / virtualenvs:** `dbus-python` and PyGObject are much easier to get from the distro than from PyPI, where they have to be compiled against system libraries. Run the script with the system `python3`, or use uv with a venv that can see the distro packages:
->
-> ```bash
-> uv venv --python /usr/bin/python3 --system-site-packages --prompt edgehop
-> uv sync
-> uv run edgehop
-> ```
+When Linux acts as a Bluetooth mouse, it asks the phone for a slow **30–50 ms** connection interval by default. That's very noticeable as lag. Real mice use about 7.5–15 ms. To fix it, uncomment and set these lines in the `[LE]` section of `/etc/bluetooth/main.conf`:
 
-## Usage
+```ini
+MinConnectionInterval=6
+MaxConnectionInterval=12
+ConnectionLatency=0
+```
+
+Then restart Bluetooth:
+
+```bash
+sudo systemctl restart bluetooth
+```
+
+## Install
 
 ```bash
 git clone https://github.com/bhavik4444/edgehop.git
 cd edgehop
-python3 phone_mouse.py                # phone sits off the right edge
-python3 phone_mouse.py --edge left    # ...or the left edge
+./install.sh
 ```
 
-Run it in a real terminal. The keyboard controls are read from that terminal, so it needs focus when you press them.
+This adds an **edgehop** launcher to your app grid and starts it now. It does **not** start at login; open it from the app grid when you want it. Use `./install.sh --autostart` if you do want it at login. `./uninstall.sh` removes it again.
 
 ### First-time pairing
 
-1. Start the program.
+1. Click the edgehop icon in the top bar and choose **Pair a phone…**. Pairing stays open for 2 minutes.
 2. On the phone, go to **Settings → Connections → Bluetooth**, scan, and tap **Laptop Mouse**.
-3. The phone and the terminal each show a 6-digit code. If they match, accept on the phone and press **`y`** in the terminal.
-4. Wait for this line:
-   ```
-   Phone subscribed to mouse reports - ready.
-   ```
+3. A dialog on the laptop shows the 6-digit code. If it matches the phone, accept on both.
+4. Optional: after connecting, the phone shows the laptop's own Bluetooth name. To keep it as "Laptop Mouse", tap ⚙ next to it on the phone and choose **Rename**.
 
-From then on, just start the program and the phone reconnects to it.
+From then on, just start edgehop and the phone reconnects. If it doesn't, tap **Laptop Mouse** in the phone's Bluetooth list.
+
+### The top-bar menu
+
+| Item | What it does |
+|---|---|
+| *status line* | Waiting for the phone / Phone connected / Cursor is on the phone. The icon changes to match. |
+| **Phone connection** | Off drops the phone and stops it reconnecting, until you switch it back on. |
+| **Screen-edge hand-off** | Turns the edge on or off. |
+| **Phone sits** | Left of / right of / above / below your screens. Remembered between runs. |
+| **Speed** | Faster, slower, or "same as a USB cable" (1.0). Remembered between runs. |
+| **Calibrate phone size…** | After clicking, you have 5 s to cross onto the phone and rest the cursor at its far side. This tells edgehop how wide the phone is, so it hands back at the right moment. Redo it if you mostly use the phone rotated. |
+| **Pair a phone…** | Opens pairing for 2 minutes. Outside that window, nobody can pair. |
+| **Quit edgehop** | Stops everything. Start it again from the app grid. |
 
 ### Using the edge
 
-- Push the cursor off the chosen edge of the **outermost** screen in that direction. With a laptop screen and a monitor to its right, `--edge right` means the right edge of the monitor. The terminal prints `-> phone`, and the phone's cursor appears at its matching edge.
+- Push the cursor off the chosen edge of the **outermost** screen on that side. The phone's cursor appears at its matching edge.
 - Use the phone as you would with a USB mouse; right click is **Back**.
-- Push back across the phone and a little past its far edge. The terminal prints `<- laptop`, and your cursor reappears at the same height it left from.
-- Press **`e`** to turn edge hand-off on or off.
+- Push back across the phone and a little past its edge to return. You come back at the same height you left from. It never hands back while you hold a button, so you can drag things on the phone.
+- The first time the phone connects after edgehop starts, GNOME asks to let edgehop **capture input**. Click **Allow**. GNOME 50 can't remember this yet: its portal doesn't implement the restore-token API (`CreateSession2`). So expect the dialog once per run. To avoid it, keep edgehop running and use **Phone connection** off/on in the menu instead of quitting. edgehop already tries the restore-token API, so the prompt goes away once a newer portal supports it.
 
-GNOME may ask for permission the first time. Click **Allow**.
+### Terminal mode (for development)
 
-### Controls
+`python3 phone_mouse.py` runs the same thing in the foreground with keyboard controls instead of the icon. Press `?` for the keys:
 
-| Key | Action |
-|---|---|
-| `e` | Edge hand-off on / off |
-| `Tab` | Switch DESK ↔ PHONE by hand |
-| Arrows / `W` `A` `S` `D` | Move the cursor (PHONE mode) |
-| `Space` | Left click |
-| `h` | Hold or release the left button (for dragging) |
-| `r` | Right click (Android treats this as **Back**) |
-| `m` | Middle click |
-| `k` / `j` | Scroll up / down |
-| `+` / `-` | Speed up / slow down |
-| `g` | Grab the real USB mouse and use it on the phone (press again to release) |
-| `y` / `n` | Accept / reject a pairing request |
-| `?` | Show help |
-| `q` / `Ctrl+C` | Quit |
+- `Tab`: switch to the phone by hand
+- arrows / WASD: move
+- `Space`: click
+- `c`: calibrate
+- `e`: edge on/off
+- `g`: grab the USB mouse for the phone
+- `+` / `-`: speed
+- `q`: quit
 
-### Options
+In terminal mode, pairing is always open and you confirm the code with `y`. Stop the app version first so the two don't conflict:
+
+```bash
+systemctl --user stop edgehop
+```
 
 | Option | What it does |
 |---|---|
-| `--edge right\|left\|top\|bottom\|off` | Which screen edge the phone sits beyond (default `right`). `off` disables edge hand-off. |
-| `--phone-size WxH` | How far the phone's cursor travels, in mouse units (default `1080x2340`). Used to tell when you've crossed back over the phone. If the cursor returns to the laptop too early, make it bigger; if you have to push too far, make it smaller. |
-| `--mouse /dev/input/eventN` | Which input device `g` grabs. By default the program picks a mouse automatically: it prefers one with "gaming" or "g360" in its name and skips virtual devices such as ydotool. |
-
-To list your input devices:
-
-```bash
-python3 -c "import evdev; [print(p, evdev.InputDevice(p).name) for p in evdev.list_devices()]"
-```
+| `--edge right\|left\|top\|bottom\|off` | Which screen edge the phone sits beyond. The default is the last one used, which you can set from the menu. |
+| `--phone-size N` | Overrides the calibrated phone size, in mouse units. |
+| `--mouse /dev/input/eventN` | Which mouse to read. By default edgehop picks one automatically: it prefers one named "gaming"/"g360" and skips virtual devices. |
+| `--tray` | Background mode with the top-bar icon. The launcher uses this. |
 
 ## How it works
 
 ```
- screen edge hit ──► InputCapture portal ──► libei events ─┐
- (GNOME / Wayland)   (compositor stops the                 │
-                      laptop cursor)                       ▼
- keyboard / evdev ─────────────────────────────► edgehop: HID report builder
-                                                           │
-                                     BlueZ (D-Bus): GATT server + advertising
-                                                           │ BLE
-                                                           ▼
-                                             Android: native mouse pointer
+ screen edge hit ──► InputCapture portal ──► compositor freezes the laptop cursor
+ (GNOME / Wayland)                           and hands input to edgehop
+                                                     │
+ USB mouse (evdev, raw counts) ──────────► edgehop: HID report builder
+                                                     │
+                               BlueZ (D-Bus): GATT server + advertising
+                                                     │ BLE
+                                                     ▼
+                                       Android: native mouse pointer
 ```
 
 **Bluetooth side**
-- The program registers an external **GATT application** with BlueZ. It contains:
-  - a **HID service** (`0x1812`): HID Information, a Report Map, a Control Point, Protocol Mode and an Input Report
-  - a **Battery service** (`0x180F`), because Android likes to see one on a HID device
-- It advertises as a peripheral with the HID service UUID and the mouse appearance value (`0x03C2`). Reading the report map requires an encrypted link, which makes Android bond (pair) with the laptop.
-- Each mouse report is 7 bytes: 5 buttons, 16-bit relative X and Y, an 8-bit wheel and an 8-bit horizontal pan.
-- Motion is collected and sent every 8 ms, about 125 Hz, so a 1000 Hz gaming mouse doesn't flood the BLE link.
-- On start and on exit, the program drops any link the phone still has open. If the phone stayed connected across a restart, it would keep its subscription to the old mouse service and never subscribe to the new one. The phone's address is saved in `~/.config/edgehop/phone`, so the program never touches other Bluetooth devices.
+- edgehop registers an external **GATT application** with BlueZ. It contains:
+  - a **HID service** (`0x1812`) with a 7-byte mouse report: 5 buttons, 16-bit X and Y, wheel and horizontal pan
+  - a **Battery service**
+- It advertises as a mouse (appearance `0x03C2`). Reading the report map requires an encrypted link, which makes Android bond (pair).
+- Motion is batched and sent every 8 ms. That timer only runs while the cursor is on the phone.
+- **Re-subscribing after a restart:** a bonded phone turns on report notifications once and assumes they stay on, like a real mouse. BlueZ forgets that setting whenever the link drops. So whenever the phone connects, edgehop briefly adds a dummy GATT service. BlueZ then sends a *Service Changed* indication, and the phone re-reads the services and subscribes again.
+- On start and exit, edgehop drops any stale link to the phone. The phone's address is saved in `~/.config/edgehop/phone`, so other Bluetooth devices are never touched.
 
 **Edge side**
-- The program asks the [InputCapture portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html) for a **pointer barrier** along the outer edge of the screens. It only arms the barrier while the phone is connected.
-- When the cursor hits the barrier, the compositor stops the laptop cursor and streams the pointer input to edgehop over **libei**, called through `ctypes`. edgehop turns that input into HID reports for the phone.
-- Android mice only move by relative amounts; nothing can place the cursor at a specific spot. So on entry, edgehop first pins the phone's cursor against the edge you came in through. From then on it counts how far you've moved across the phone. When you push past that edge again, it releases the capture and puts the laptop cursor back where it left.
+- edgehop asks the [InputCapture portal](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.InputCapture.html) for a **pointer barrier** along the outer edge of the screens. The barrier is only armed while the phone is connected.
+- When the cursor hits the barrier, the compositor freezes the laptop cursor. edgehop then reads your USB mouse's raw events (evdev) and forwards them to the phone. libei, called through `ctypes`, keeps the capture alive, and its events are used as a fallback when no USB mouse is readable. edgehop only listens to the mouse while it's on the phone.
+- Android mice only move by relative amounts, so on entry edgehop pins the phone's cursor against the edge you came in through. From there it counts your movement across the phone, using the calibrated width as the limit. When you push back past that edge, it releases the capture and returns the laptop cursor to where it left.
 - If edgehop quits or crashes, the portal session closes and GNOME gives the cursor back automatically.
+
+**Cost:** about 0% CPU while idle, a little while the cursor is on the phone, and roughly 60 MB of memory. While the phone is connected, the radio exchanges a tiny packet every 7.5–15 ms, comparable to any Bluetooth mouse. While waiting, it advertises about once a second.
 
 ## Troubleshooting
 
-- **"Laptop Mouse" doesn't show up on the phone.** Check `bluetoothctl show` for `Roles: peripheral`, and look for `Advertising as 'Laptop Mouse'.` in the program output.
-- **It's paired, but the phone doesn't reconnect or the cursor doesn't move.** Restart the program; it resets the phone's link on start. If that doesn't help, remove "Laptop Mouse" (it may show as your laptop's name) in the phone's Bluetooth settings and pair again. Do the same any time you change the HID descriptor, because Android caches it.
+- **See what it's doing:**
+  ```bash
+  journalctl --user -u edgehop -f
+  ```
+- **"Laptop Mouse" doesn't show up on the phone.** Choose **Pair a phone…** first. Check `bluetoothctl show` for `Roles: peripheral`.
+- **Connected, but no cursor on the phone.** Watch the log for `Phone subscribed to mouse reports`. If the log says the phone isn't taking mouse reports, unpair "Laptop Mouse" on the phone and pair again.
 - **Paired with a different phone?** Delete `~/.config/edgehop/phone`.
-- **Nothing happens at the screen edge.** Check that the status line shows `edge=<side> edge` (it shows `off` until the phone is connected). Look for the `Edge hand-off: screens [...]` line. It should list your monitors and name the edge being used.
-- **The cursor comes back too early or too late.** Adjust `--phone-size`. Turning off pointer acceleration on the phone, if One UI offers it, makes this much more consistent.
-- **Cursor speed feels off.** Use `+` / `-`. Android also has its own pointer speed setting under **Settings → General management → Mouse and trackpad**.
-- **`g` says it can't find or grab a mouse.** Make sure you're in the `input` group, or pass `--mouse /dev/input/eventN`.
+- **Nothing happens at the screen edge.** The edge is only armed while the phone is connected. Check the log for the `Edge hand-off: screens [...]` line, and check **Phone sits** in the menu.
+- **The cursor comes back too early or too late.** Use **Calibrate phone size…**, and redo it after rotating the phone. Turning off pointer acceleration on the phone, if One UI offers it, makes this much more consistent.
+- **Laggy.** Apply the Bluetooth interval setting above.
 
 ## Roadmap
 
 - [x] The laptop acts as a BLE mouse for the phone, staying connected while idle.
 - [x] Edge hand-off via the InputCapture portal. The original plan was a virtual third monitor, which turned out to be unnecessary and would have let windows wander onto a screen that doesn't exist.
-- [ ] Auto-calibrate the phone size, so `--phone-size` isn't needed.
-- [ ] Run in the background (systemd user service), with a tray icon or notification for status.
+- [x] Raw mouse input, calibration, and reliable reconnects.
+- [x] Background app with a top-bar icon.
+- [ ] Detect phone rotation, or calibrate automatically.
 - [ ] Optional keyboard forwarding while the cursor is on the phone.
 
 ## License

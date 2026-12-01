@@ -102,28 +102,59 @@ BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_BACK, BTN_FWD = 1, 2, 4, 8, 16
 CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
                           "edgehop")
 PHONE_FILE = os.path.join(CONFIG_DIR, "phone")
-# Last speed set with +/-, so it sticks between runs.
-SPEED_FILE = os.path.join(CONFIG_DIR, "speed")
-# Desktop motion is already accelerated by GNOME and Android accelerates it
-# again, so 1:1 feels far too fast. Start lower.
-DEFAULT_SPEED = 0.5
+# Last speed set with +/-, so it sticks between runs. Speed multiplies the
+# mouse's raw counts; 1.0 = exactly what the phone gets over a USB cable.
+SPEED_FILE = os.path.join(CONFIG_DIR, "mouse-speed")
+DEFAULT_SPEED = 1.0
+# Phone size along the crossing axis, set with the calibrate key.
+EXTENT_FILE = os.path.join(CONFIG_DIR, "phone-extent")
+DEFAULT_EXTENT = 1600
+
+
+def _read_float(path, default, lo, hi):
+    try:
+        with open(path) as f:
+            return min(hi, max(lo, float(f.read().strip())))
+    except (OSError, ValueError):
+        return default
+
+
+def _write_float(path, value):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(f"{value:.3f}\n")
+    except OSError:
+        pass
+
+
+# Which screen edge the phone sits beyond.
+EDGE_FILE = os.path.join(CONFIG_DIR, "edge")
+
+
+def _read_text(path, default):
+    try:
+        with open(path) as f:
+            return f.read().strip() or default
+    except OSError:
+        return default
+
+
+def _write_text(path, value):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(path, "w") as f:
+            f.write(value + "\n")
+    except OSError:
+        pass
 
 
 def load_speed():
-    try:
-        with open(SPEED_FILE) as f:
-            return min(8.0, max(0.1, float(f.read().strip())))
-    except (OSError, ValueError):
-        return DEFAULT_SPEED
+    return _read_float(SPEED_FILE, DEFAULT_SPEED, 0.1, 8.0)
 
 
 def save_speed(speed):
-    try:
-        os.makedirs(CONFIG_DIR, exist_ok=True)
-        with open(SPEED_FILE, "w") as f:
-            f.write(f"{speed:.3f}\n")
-    except OSError:
-        pass
+    _write_float(SPEED_FILE, speed)
 
 
 def log(msg):
@@ -140,8 +171,8 @@ def to_bytes_array(value):
 # GATT server objects (BlueZ external GATT application)
 # --------------------------------------------------------------------------
 class Application(dbus.service.Object):
-    def __init__(self, bus):
-        self.path = APP_PATH
+    def __init__(self, bus, path=APP_PATH):
+        self.path = path
         self.services = []
         super().__init__(bus, self.path)
 
@@ -162,7 +193,7 @@ class Application(dbus.service.Object):
 
 class Service(dbus.service.Object):
     def __init__(self, app, index, uuid):
-        self.path = f"{APP_PATH}/service{index}"
+        self.path = f"{app.path}/service{index}"
         self.bus = app._connection
         self.uuid = uuid
         self.characteristics = []
@@ -374,6 +405,7 @@ HELP = """
 Push the cursor off the screen edge towards the phone to control it; push
 back past the phone's edge to return. Keys (terminal must be focused):
   e          edge hand-off on/off
+  c          calibrate: on the phone, rest the cursor at the far side, press c
   Tab        switch DESK <-> PHONE by hand (DESK = connected but idle)
   arrows/WASD move cursor            space  left click     h  hold/release left (drag)
   r          right click (= Back)    m      middle click   k / j  scroll up / down
@@ -410,6 +442,18 @@ class Controller:
         self.edge = None  # EdgeHop, when screen-edge hand-off is on
         self.phone_link = False  # known phone connected (see phone_ready)
         self.last_ready = False
+        self.nudge_app = None  # dummy GATT app toggled to make the phone resubscribe
+        self.nudge_registered = False
+        self.nudging = False
+        self.nudge_tries = 0
+        self.relinked = False  # dropped the link once to force a fresh resubscribe
+        self.raw_dev = None  # USB mouse read directly while the cursor is on the phone
+        self.raw_watch = None
+        self.flush_src = None  # 8 ms send timer, only runs while on the phone
+        self.tray = None  # Tray, in --tray (background) mode
+        self.always_pairable = True  # terminal mode; tray mode pairs on request
+        self.pairing_timer = None
+        self.connection_on = True  # advertising so the phone can connect
 
     # ---- status -------------------------------------------------------
     def status(self):
@@ -421,6 +465,68 @@ class Controller:
         else:
             edge = f"{self.edge.edge} edge" if self.edge.enabled else "off"
         log(f"[{link}] mode={mode} edge={edge} speed={self.speed:.2f}{grab}")
+        if self.tray:
+            self.tray.update()
+
+    # ---- settings changed from the tray ------------------------------
+    def set_speed(self, speed):
+        self.speed = min(8.0, max(0.1, speed))
+        save_speed(self.speed)
+        self.status()
+
+    def set_edge_side(self, side):
+        _write_text(EDGE_FILE, side)
+        if self.edge:
+            self.edge.set_side(side)
+        self.status()
+
+    def calibrate_soon(self, delay=5):
+        """Tray can't be clicked while the cursor is on the phone, so wait."""
+        def go():
+            extent = self.edge.calibrate() if self.edge else None
+            if extent:
+                _write_float(EXTENT_FILE, extent)
+            if self.tray:
+                self.tray.notify("Calibrated" if extent else "Calibration skipped",
+                                 f"Phone is {extent:.0f} units across." if extent else
+                                 "Move onto the phone and rest the cursor at its far side "
+                                 "before the countdown ends.")
+            return False
+        GLib.timeout_add_seconds(delay, go)
+
+    def start_pairing(self, seconds=120):
+        """Accept a new phone for a while (tray mode)."""
+        self.adapter.Set(ADAPTER_IFACE, "Pairable", dbus.Boolean(True))
+        if self.pairing_timer:
+            GLib.source_remove(self.pairing_timer)
+        self.pairing_timer = GLib.timeout_add_seconds(seconds, self.stop_pairing)
+        if not self.connection_on:
+            self.set_connection(True)
+        log(f"Pairing open for {seconds} s.")
+
+    def stop_pairing(self):
+        self.pairing_timer = None
+        if not self.always_pairable:
+            try:
+                self.adapter.Set(ADAPTER_IFACE, "Pairable", dbus.Boolean(False))
+            except dbus.DBusException:
+                pass
+        return False
+
+    def set_connection(self, on):
+        """On: advertise so the phone can (re)connect. Off: drop the phone and
+        stop advertising, so it stays disconnected until switched back on."""
+        self.connection_on = on
+        ad_mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
+        if on:
+            self.restart_advertising()
+        else:
+            try:
+                ad_mgr.UnregisterAdvertisement(self.adv.get_path())
+            except dbus.DBusException:
+                pass
+            self.reset_phone_link("Connection off")
+        self.status()
 
     # ---- edge hand-off callbacks (from EdgeHop) ------------------------
     def edge_enter(self, direction):
@@ -432,6 +538,7 @@ class Controller:
         # laptop knows where it is (Android has no "move to x,y" for mice).
         for _ in range(8):
             self.send(-direction[0] * 4000, -direction[1] * 4000)
+        self.watch_raw(True)
         log("-> phone")
 
     def edge_motion(self, dx, dy):
@@ -446,6 +553,7 @@ class Controller:
         self.pan += pan
 
     def edge_leave(self):
+        self.watch_raw(False)
         if self.phone_mode:
             self.set_phone_mode(False, quiet=True)
             log("<- laptop")
@@ -488,26 +596,80 @@ class Controller:
         """Drop the phone's link so it reconnects to the current mouse service.
         Otherwise a phone that stayed connected across a restart keeps its old
         subscription and never subscribes to the new one."""
+        dropped = False
         for path, d in list(self.connected_phones()):
             try:
                 dbus.Interface(self.bus.get_object(BLUEZ, path), DEVICE_IFACE).Disconnect()
                 log(f"{why}: dropped link to {d.get('Alias', path)}.")
+                dropped = True
             except dbus.DBusException:
                 pass
+        if dropped and self.report.notifying:
+            self.report.notifying = False  # its subscription is gone with the link
+            self.update_ready()
 
     def phone_ready(self):
-        """The phone can receive mouse reports: it subscribed this session, or
-        it's our known (bonded) phone and connected - a bonded phone keeps its
-        subscription across reconnects and doesn't subscribe again."""
-        return bool(self.report.notifying or self.phone_link)
+        """The phone is subscribed to mouse reports, so they actually arrive."""
+        return bool(self.report.notifying)
 
     def refresh_phone_link(self):
+        """Called shortly after a device (dis)connects."""
         try:
             self.phone_link = bool(self.saved_phone()) and any(True for _ in self.connected_phones())
         except dbus.DBusException:
             self.phone_link = False
+        if self.phone_link and not self.report.notifying and not self.nudging:
+            self.nudging = True
+            self.nudge_tries = 0
+            self.retry_nudge()
         self.update_ready()
         return False  # also used as a one-shot GLib callback
+
+    def retry_nudge(self):
+        """Nudge until the phone resubscribes: the phone sometimes ignores the
+        first 'Service Changed' if it arrives while it's still setting up the
+        link. After a few tries, drop the link once so the phone reconnects
+        from scratch."""
+        if self.report.notifying or not self.phone_link:
+            self.nudging = False
+            return False
+        if self.nudge_tries < 4:
+            self.nudge_tries += 1
+            self.nudge_phone()
+            GLib.timeout_add(3000, self.retry_nudge)
+            return False
+        self.nudging = False
+        if not self.relinked:
+            self.relinked = True
+            self.reset_phone_link("Phone didn't resubscribe; reconnecting it")
+            return False
+        log("Phone is connected but not taking mouse reports. "
+            "Unpair 'Laptop Mouse' on the phone and pair again.")
+        if self.tray:
+            self.tray.notify("Phone isn't receiving the mouse",
+                             "Unpair 'Laptop Mouse' on the phone, then use 'Pair a phone...'.")
+        return False
+
+    def nudge_phone(self):
+        """Make a bonded phone subscribe again.
+
+        A bonded phone turns on report notifications once and assumes they
+        stay on (real mice remember that), but BlueZ forgets it whenever the
+        link drops. So after a restart the phone waits for reports that BlueZ
+        never sends. Adding or removing a tiny dummy service makes BlueZ send
+        the phone a 'Service Changed' indication; the phone then re-reads our
+        services and subscribes again, which calls StartNotify on us."""
+        mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), GATT_MANAGER_IFACE)
+        if self.nudge_registered:
+            mgr.UnregisterApplication(self.nudge_app.get_path(),
+                                      reply_handler=lambda: None, error_handler=lambda e: None)
+        else:
+            mgr.RegisterApplication(self.nudge_app.get_path(), {},
+                                    reply_handler=lambda: None,
+                                    error_handler=lambda e: log(f"Nudge failed: {e}"))
+        self.nudge_registered = not self.nudge_registered
+        log("Asking the phone to refresh the mouse connection...")
+
 
     def update_ready(self):
         ready = self.phone_ready()
@@ -516,6 +678,10 @@ class Controller:
         self.last_ready = ready
         if ready:
             log("Phone ready.")
+            # Ask GNOME for the screen edge only now that it's actually needed
+            # (it can't remember the answer, so this keeps the dialog rare).
+            if self.edge and self.edge.wanted:
+                self.edge.start()
         else:
             log("Phone gone (disconnected?).")
             self.set_phone_mode(False, quiet=True)
@@ -526,6 +692,7 @@ class Controller:
     def on_notify_change(self, on):
         if on:
             log("Phone subscribed to mouse reports.")
+            self.relinked = False
             try:
                 self.remember_phone()
             except (dbus.DBusException, OSError):
@@ -538,14 +705,23 @@ class Controller:
         try:
             props = dbus.Interface(self.bus.get_object(BLUEZ, path), PROP_IFACE)
             name = props.Get(DEVICE_IFACE, "Alias")
+            address = str(props.Get(DEVICE_IFACE, "Address"))
+            icon = str(props.Get(DEVICE_IFACE, "Icon")) if "Icon" in props.GetAll(DEVICE_IFACE) else ""
         except dbus.DBusException:
-            name = path
+            name, address, icon = path, "", ""
+        saved = self.saved_phone()
+        is_phone = (address == saved) if saved else not icon.startswith(("audio", "input", "video"))
         if changed["Connected"]:
             log(f"Bluetooth connected: {name}")
             # Give the link a moment to encrypt before sending reports.
             GLib.timeout_add(1500, self.refresh_phone_link)
         else:
             log(f"Bluetooth disconnected: {name}")
+            if is_phone and self.report.notifying:
+                # BlueZ forgets the phone's subscription when the link drops
+                # (and doesn't tell us), so forget it too: the next connection
+                # then goes through nudge_phone() and the phone resubscribes.
+                self.report.notifying = False
             self.refresh_phone_link()
             # Make sure we're advertising again so the phone can come back.
             GLib.timeout_add(500, self.restart_advertising)
@@ -558,19 +734,29 @@ class Controller:
         except dbus.DBusException:
             name = device
         self.pending_pair = (ok, err)
+        if self.tray:
+            self.tray.ask_pairing(name, info, self.answer_pairing)
+            return
         log(f">>> Pairing request from '{name}' ({info}). Check the code matches the phone, then press y / n.")
 
     def cancel_pairing(self):
         if self.pending_pair:
             log("Pairing cancelled.")
         self.pending_pair = None
+        if self.tray:
+            self.tray.close_dialog()
 
     def answer_pairing(self, yes):
+        if not self.pending_pair:
+            return
         ok, err = self.pending_pair
         self.pending_pair = None
         if yes:
             ok()
             log("Pairing accepted.")
+            if self.pairing_timer:  # one phone per "Pair a phone" click
+                GLib.source_remove(self.pairing_timer)
+                self.stop_pairing()
         else:
             err(dbus.DBusException("org.bluez.Error.Rejected", "Rejected by user"))
             log("Pairing rejected.")
@@ -612,11 +798,16 @@ class Controller:
             log("Phone isn't connected yet - pair/connect first.")
             return
         self.phone_mode = on
+        if on and not self.flush_src:
+            self.flush_src = GLib.timeout_add(8, self.flush)
         if not on:
             self.held_left = False
             self.set_buttons(0)
             self.dx = self.dy = 0
             self.wheel = self.pan = 0
+            if self.flush_src:
+                GLib.source_remove(self.flush_src)
+                self.flush_src = None
             if self.grabbed:
                 self.release_mouse()
             if self.edge and self.edge.captured:
@@ -653,6 +844,59 @@ class Controller:
         for _, d in candidates[1:]:
             d.close()
         return candidates[0][1]
+
+    # ---- raw mouse input for edge hand-off -----------------------------
+    def start_raw_input(self):
+        """While the cursor is on the phone, read the USB mouse's raw counts
+        (no GNOME acceleration) - exactly what the phone would get over a USB
+        cable. The device is only watched while on the phone, so moving the
+        mouse on the laptop costs nothing."""
+        dev = self.find_mouse()
+        if not dev:
+            log("No USB mouse readable - using GNOME's (accelerated) pointer input instead.")
+            return
+        self.raw_dev = dev
+        log(f"Phone gets raw input from '{dev.name}'.")
+
+    def watch_raw(self, on):
+        if on and self.raw_dev and not self.raw_watch:
+            try:  # drop whatever piled up while we weren't listening
+                while self.raw_dev.read_one() is not None:
+                    pass
+            except OSError:
+                pass
+            self.raw_watch = GLib.io_add_watch(self.raw_dev.fd,
+                                               GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR,
+                                               self.on_raw_input)
+        elif not on and self.raw_watch:
+            GLib.source_remove(self.raw_watch)
+            self.raw_watch = None
+
+    def on_raw_input(self, fd, cond):
+        edge = self.edge
+        try:
+            for ev in self.raw_dev.read():
+                if not (edge and edge.captured):
+                    continue
+                if ev.type == ecodes.EV_REL:
+                    if ev.code == ecodes.REL_X:
+                        edge.feed("motion", ev.value, 0)
+                    elif ev.code == ecodes.REL_Y:
+                        edge.feed("motion", 0, ev.value)
+                    elif ev.code == ecodes.REL_WHEEL:
+                        edge.feed("wheel", 0, -ev.value)  # feed() uses libei's +down
+                    elif ev.code == ecodes.REL_HWHEEL:
+                        edge.feed("wheel", ev.value, 0)
+                elif ev.type == ecodes.EV_KEY and ev.value in (0, 1):
+                    edge.feed("button", ev.code, ev.value == 1)
+        except BlockingIOError:
+            pass
+        except OSError:
+            log("USB mouse unplugged - falling back to GNOME's pointer input.")
+            self.raw_dev = None
+            self.raw_watch = None
+            return False
+        return True
 
     def grab_mouse(self):
         if not self.phone_ready():
@@ -740,6 +984,12 @@ class Controller:
         if k == "\t":
             self.set_phone_mode(not self.phone_mode)
             return
+        if k == "c":
+            if self.edge:
+                extent = self.edge.calibrate()
+                if extent:
+                    _write_float(EXTENT_FILE, extent)
+            return
         if k == "e":
             if self.edge:
                 self.edge.toggle()
@@ -790,6 +1040,8 @@ class Controller:
 
     # ---- lifecycle ----------------------------------------------------
     def restart_advertising(self):
+        if not self.connection_on:
+            return False
         ad_mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
         try:
             ad_mgr.UnregisterAdvertisement(self.adv.get_path())
@@ -804,7 +1056,8 @@ class Controller:
     def start(self):
         self.adapter.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
         self.old_pairable = bool(self.adapter.Get(ADAPTER_IFACE, "Pairable"))
-        self.adapter.Set(ADAPTER_IFACE, "Pairable", dbus.Boolean(True))
+        if self.always_pairable:
+            self.adapter.Set(ADAPTER_IFACE, "Pairable", dbus.Boolean(True))
         self.reset_phone_link("Fresh start")
 
         self.agent = Agent(self.bus, self)
@@ -829,7 +1082,6 @@ class Controller:
             self.on_device_props, dbus_interface=PROP_IFACE,
             signal_name="PropertiesChanged", path_keyword="path")
 
-        GLib.timeout_add(8, self.flush)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             for sig in (2, 15):  # SIGINT, SIGTERM
@@ -856,6 +1108,12 @@ class Controller:
             self.reset_phone_link("Shutting down")
         except dbus.DBusException:
             pass
+        if self.nudge_registered:
+            try:
+                dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), GATT_MANAGER_IFACE) \
+                    .UnregisterApplication(self.nudge_app.get_path())
+            except dbus.DBusException:
+                pass
         for call in (
             lambda: dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
                 .UnregisterAdvertisement(ADV_PATH),
@@ -883,16 +1141,22 @@ def find_adapter(bus):
 def main():
     ap = argparse.ArgumentParser(description="Use this laptop as a Bluetooth mouse for a phone.")
     ap.add_argument("--mouse", help="evdev device of the real mouse, e.g. /dev/input/event5")
-    ap.add_argument("--edge", choices=["right", "left", "top", "bottom", "off"], default="right",
-                    help="screen edge the phone sits beyond (default: right)")
-    ap.add_argument("--phone-size", default="1080x2340",
-                    help="phone cursor travel as WIDTHxHEIGHT in mouse units, used to know "
-                         "when you've come back across the phone (default: 1080x2340)")
+    ap.add_argument("--edge", choices=["right", "left", "top", "bottom", "off"], default=None,
+                    help="screen edge the phone sits beyond (default: last one used, else right)")
+    ap.add_argument("--phone-size", type=float, default=None,
+                    help="how far the phone cursor travels across the phone, in mouse units, "
+                         "used to know when you've come back over it. Normally set by "
+                         "calibrating with 'c' (default: saved value, else %d)" % DEFAULT_EXTENT)
+    ap.add_argument("--tray", action="store_true",
+                    help="run in the background with a top-bar icon instead of terminal keys "
+                         "(this is what the login service uses)")
     args = ap.parse_args()
-    try:
-        phone_w, phone_h = (int(v) for v in args.phone_size.lower().split("x"))
-    except ValueError:
-        sys.exit("--phone-size must look like 1080x2340")
+    extent = args.phone_size or _read_float(EXTENT_FILE, DEFAULT_EXTENT, 100, 100000)
+    edge_side = args.edge or _read_text(EDGE_FILE, "right")
+    if edge_side not in ("right", "left", "top", "bottom", "off"):
+        edge_side = "right"
+    if args.edge and args.edge != "off":
+        _write_text(EDGE_FILE, args.edge)
 
     dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
     bus = dbus.SystemBus()
@@ -904,18 +1168,30 @@ def main():
     report = build_gatt(app)
     ctl = Controller(bus, adapter_path, report, args.mouse)
     ctl.app = app
+    nudge = Application(bus, "/org/bluez/edgehopnudge")
+    nudge_service = Service(nudge, 0, "8f2b3c4e-6a1d-4e0b-9c57-3d2e1f0a7b61")
+    Characteristic(nudge_service, 0, "8f2b3c4e-6a1d-4e0b-9c57-3d2e1f0a7b62", ["read"], b"\x00")
+    ctl.nudge_app = nudge
+    if args.tray:
+        try:
+            from .tray import Tray
+        except ImportError:
+            from tray import Tray  # run as a plain script
+        ctl.always_pairable = False  # pair only after "Pair a phone..." in the menu
+        ctl.tray = Tray(ctl)
     try:
         ctl.start()
-        log(HELP)
-        log("On the phone: Settings > Connections > Bluetooth > scan, tap 'Laptop Mouse'.")
-        if args.edge != "off":
+        if not args.tray:
+            log(HELP)
+            log("On the phone: Settings > Connections > Bluetooth > scan, tap 'Laptop Mouse'.")
+        if edge_side != "off":
             try:
                 from .edge import EdgeHop
             except ImportError:
                 from edge import EdgeHop  # run as a plain script
-            extent = phone_w if args.edge in ("left", "right") else phone_h
-            ctl.edge = EdgeHop(ctl, args.edge, extent, log)
-            ctl.edge.start()
+            ctl.edge = EdgeHop(ctl, edge_side, extent, log)
+            # ctl.edge.start() happens when the phone first connects (update_ready)
+            ctl.start_raw_input()
         ctl.status()
         ctl.loop.run()
     finally:

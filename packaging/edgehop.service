@@ -1,0 +1,12 @@
+[Unit]
+Description=edgehop - use your laptop's mouse on your phone over Bluetooth
+PartOf=graphical-session.target
+After=graphical-session.target bluetooth.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u @REPO@/phone_mouse.py --tray
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

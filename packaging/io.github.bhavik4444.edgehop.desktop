@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=edgehop
+Comment=Use your laptop's mouse on your phone over Bluetooth
+Exec=systemctl --user start edgehop.service
+Icon=input-mouse
+Terminal=false
+Categories=Utility;
+Keywords=phone;mouse;bluetooth;android;
