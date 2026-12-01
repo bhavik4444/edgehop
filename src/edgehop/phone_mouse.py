@@ -712,11 +712,20 @@ class Controller:
             address = str(props.Get(DEVICE_IFACE, "Address"))
             icon = str(props.Get(DEVICE_IFACE, "Icon")) if "Icon" in props.GetAll(DEVICE_IFACE) else ""
         except dbus.DBusException:
-            name, address, icon = path, "", ""
+            # BlueZ can be too busy to answer right after a resume; the
+            # address is also in the object path (.../dev_28_72_C6_...).
+            tail = str(path).rsplit("/", 1)[-1]
+            address = tail[4:].replace("_", ":") if tail.startswith("dev_") else ""
+            name, icon = address or path, ""
         saved = self.saved_phone()
         is_phone = (address == saved) if saved else not icon.startswith(("audio", "input", "video"))
         if changed["Connected"]:
             log(f"Bluetooth connected: {name}")
+            if is_phone:
+                # A new link never carries the old subscription (BlueZ drops
+                # it on disconnect), so always make the phone subscribe again.
+                self.report.notifying = False
+                self.update_ready()
             # Give the link a moment to encrypt before sending reports.
             GLib.timeout_add(1500, self.refresh_phone_link)
         else:

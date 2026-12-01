@@ -236,9 +236,12 @@ class EdgeHop:
         def on_response(code, results):
             match.remove()
             if code != 0:
-                self.log(f"Edge hand-off: {what} was {'cancelled' if code == 1 else 'refused'}.")
+                # 1 = you clicked Cancel/Deny; 2 = ended some other way
+                # (e.g. GNOME dismissed it around a lock or resume).
+                self.log(f"Edge hand-off: {what} was "
+                         f"{'declined' if code == 1 else 'dismissed by GNOME'}.")
                 if on_fail:
-                    on_fail()
+                    on_fail(int(code))
                 return
             callback(results)
 
@@ -502,9 +505,9 @@ class EdgeHop:
 
         self.wait_timer = GLib.timeout_add_seconds(2, tick)
 
-    def _permission_failed(self):
+    def _permission_failed(self, code=1):
         self.started = False
-        if self.interrupted:
+        if self.interrupted or code != 1:
             # The dialog was swept away by a lock/suspend: ask again afterwards.
             self.interrupted = False
             self._wait_then_start()
