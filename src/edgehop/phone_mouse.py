@@ -700,6 +700,10 @@ class Controller:
         self.update_ready()
 
     def on_device_props(self, interface, changed, invalidated, path=None):
+        if interface == ADAPTER_IFACE and path == self.adapter_path and changed.get("Powered"):
+            # Adapter came back (e.g. after a resume): advertise again.
+            GLib.timeout_add(1000, self.restart_advertising)
+            return
         if interface != DEVICE_IFACE or "Connected" not in changed:
             return
         try:
@@ -1039,7 +1043,9 @@ class Controller:
             self.wheel -= 1
 
     # ---- lifecycle ----------------------------------------------------
-    def restart_advertising(self):
+    def restart_advertising(self, attempt=0):
+        """(Re)start advertising. Retries for a while, because right after a
+        resume the adapter isn't ready yet and BlueZ refuses."""
         if not self.connection_on:
             return False
         ad_mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
@@ -1047,10 +1053,17 @@ class Controller:
             ad_mgr.UnregisterAdvertisement(self.adv.get_path())
         except dbus.DBusException:
             pass
+
+        def failed(e):
+            if attempt < 30:
+                GLib.timeout_add_seconds(2, lambda: self.restart_advertising(attempt + 1))
+            else:
+                log(f"Advertising restart failed: {e}")
+
         ad_mgr.RegisterAdvertisement(
             self.adv.get_path(), {},
-            reply_handler=lambda: None,
-            error_handler=lambda e: log(f"Advertising restart failed: {e}"))
+            reply_handler=lambda: attempt and log(f"Advertising as '{DEVICE_NAME}' again."),
+            error_handler=failed)
         return False
 
     def start(self):

@@ -193,6 +193,18 @@ class EdgeHop:
         self.depth = 0.0         # estimated distance into the phone (clamped)
         self.travel = 0.0        # same, unclamped (for calibration)
         self.scroll_acc = 0.0
+        self.sleeping = False    # laptop suspending (logind PrepareForSleep)
+        self.interrupted = False # a lock/suspend happened while GNOME's dialog was up
+        self.wait_timer = None   # waiting for wake + unlock before asking GNOME
+
+        try:
+            dbus.SystemBus().add_signal_receiver(
+                self._on_prepare_for_sleep, signal_name="PrepareForSleep",
+                dbus_interface="org.freedesktop.login1.Manager")
+        except dbus.DBusException:
+            pass
+        self.bus.add_signal_receiver(self._on_lock_changed, signal_name="ActiveChanged",
+                                     dbus_interface="org.gnome.ScreenSaver")
 
         for sig, fn in (("Activated", self._on_activated), ("Deactivated", self._on_deactivated),
                         ("Disabled", self._on_disabled), ("ZonesChanged", self._on_zones_changed)):
@@ -214,7 +226,7 @@ class EdgeHop:
                      "GNOME will ask for permission every time.")
 
     # ---- portal plumbing ---------------------------------------------
-    def _request(self, call, callback, what):
+    def _request(self, call, callback, what, on_fail=None):
         """Run a portal call that answers through a Request object."""
         self.n_tokens += 1
         token = f"edgehop{os.getpid()}_{self.n_tokens}"
@@ -225,6 +237,8 @@ class EdgeHop:
             match.remove()
             if code != 0:
                 self.log(f"Edge hand-off: {what} was {'cancelled' if code == 1 else 'refused'}.")
+                if on_fail:
+                    on_fail()
                 return
             callback(results)
 
@@ -243,7 +257,11 @@ class EdgeHop:
         later starts don't ask again. Falls back to the old CreateSession."""
         if self.started:
             return
+        if self.sleeping or self._screen_locked():
+            self._wait_then_start()
+            return
         self.started = True
+        self.interrupted = False
         self.log("Edge hand-off: asking GNOME for permission to use the screen edge...")
         try:
             res = self.ic.CreateSession2(dbus.Dictionary(
@@ -276,7 +294,7 @@ class EdgeHop:
                 opts["restore_token"] = token
             self.ic.Start(self.session, "", opts)
 
-        self._request(call, started, "permission request")
+        self._request(call, started, "permission request", self._permission_failed)
 
     def _start_legacy(self):
         def created(results):
@@ -288,7 +306,7 @@ class EdgeHop:
             opts["capabilities"] = dbus.UInt32(PORTAL_CAP_POINTER)
             self.ic.CreateSession("", opts)
 
-        self._request(call, created, "permission request")
+        self._request(call, created, "permission request", self._permission_failed)
 
     def _connect_eis(self):
         try:
@@ -444,6 +462,61 @@ class EdgeHop:
         if self.wanted:  # e.g. after a screen change: set the barrier up again
             GLib.timeout_add(500, lambda: (self._setup_barrier(), False)[1])
 
+    # ---- asking at a sensible moment -----------------------------------
+    def _screen_locked(self):
+        try:
+            ss = self.bus.get_object("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver")
+            return bool(dbus.Interface(ss, "org.gnome.ScreenSaver").GetActive())
+        except dbus.DBusException:
+            return False  # not GNOME / no screensaver service: assume unlocked
+
+    def _on_prepare_for_sleep(self, going):
+        self.sleeping = bool(going)
+        if going:
+            self.interrupted = True
+
+    def _on_lock_changed(self, active):
+        if active:
+            self.interrupted = True
+
+    def _wait_then_start(self):
+        """Ask GNOME once the laptop is awake and unlocked (and has been for a
+        couple of seconds), so the dialog isn't lost behind the lock screen."""
+        if self.wait_timer:
+            return
+        calm = [0]
+
+        def tick():
+            if not (self.wanted and self.ctl.phone_ready()) or self.session:
+                self.wait_timer = None
+                return False  # no longer needed; update_ready() handles reconnects
+            if self.sleeping or self._screen_locked():
+                calm[0] = 0
+                return True
+            calm[0] += 1
+            if calm[0] < 2:
+                return True
+            self.wait_timer = None
+            self.start()
+            return False
+
+        self.wait_timer = GLib.timeout_add_seconds(2, tick)
+
+    def _permission_failed(self):
+        self.started = False
+        if self.interrupted:
+            # The dialog was swept away by a lock/suspend: ask again afterwards.
+            self.interrupted = False
+            self._wait_then_start()
+            return
+        # You said no: leave the edge off until you switch it back on.
+        self.wanted = False
+        if getattr(self.ctl, "tray", None):
+            self.ctl.tray.notify("Screen-edge hand-off is off",
+                                 "GNOME's permission was declined. Switch "
+                                 "'Screen-edge hand-off' back on to be asked again.")
+        self.ctl.status()
+
     def _on_session_closed(self, *args, path=None):
         if self.session and str(path) == self.session:
             self._lost_session("GNOME closed the session")
@@ -471,7 +544,7 @@ class EdgeHop:
         self.barrier_ready = False
         self.started = False
         if self.wanted and self.ctl.phone_ready():
-            GLib.timeout_add(1000, lambda: (self.start(), False)[1])
+            self._wait_then_start()  # e.g. after a suspend: wait for wake + unlock
         # otherwise update_ready() starts it when the phone next connects
         self.ctl.status()
 
