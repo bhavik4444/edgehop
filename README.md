@@ -6,6 +6,8 @@ Move your mouse off the edge of your laptop screen and it hops onto your phone.
 
 > **Status: early prototype.** This is step 1 of a bigger idea (see [Roadmap](#roadmap)). It is being built on Ubuntu 26.04 (GNOME, Wayland) with BlueZ 5.85 and a Samsung Galaxy S25 Ultra.
 
+> **AI-generated code:** this code is purely AI-generated (with Claude), with human assistance and guidance: the idea, design decisions, testing and direction come from a human; the code itself was written by AI.
+
 ## Features
 
 - Shows up on the phone as a normal Bluetooth mouse named **Laptop Mouse**, using the standard BLE HID-over-GATT profile. Nothing needs to be installed on the phone.
