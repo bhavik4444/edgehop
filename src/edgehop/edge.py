@@ -195,7 +195,8 @@ class EdgeHop:
         self.scroll_acc = 0.0
         self.sleeping = False    # laptop suspending (logind PrepareForSleep)
         self.interrupted = False # a lock/suspend happened while GNOME's dialog was up
-        self.wait_timer = None   # waiting for wake + unlock before asking GNOME
+        self.wait_timer = None   # one-shot: ask GNOME shortly after wake + unlock
+        self.restart_wanted = False
 
         try:
             dbus.SystemBus().add_signal_receiver(
@@ -477,33 +478,44 @@ class EdgeHop:
         self.sleeping = bool(going)
         if going:
             self.interrupted = True
+            # Hand the edge back to GNOME *now*: while edgehop holds a capture
+            # session, GNOME Shell can't finish locking the screen and suspend
+            # stalls for logind's full 30 s timeout. GNOME drops the session
+            # on suspend anyway, so nothing is lost.
+            if self.session or self.ei:
+                self._lost_session("laptop is suspending")
+        elif self.restart_wanted and not self._screen_locked():
+            self._schedule_start()
 
     def _on_lock_changed(self, active):
         if active:
             self.interrupted = True
+        elif self.restart_wanted and not self.sleeping:
+            self._schedule_start()
 
     def _wait_then_start(self):
-        """Ask GNOME once the laptop is awake and unlocked (and has been for a
-        couple of seconds), so the dialog isn't lost behind the lock screen."""
+        """Ask GNOME once the laptop is awake and unlocked, so the dialog isn't
+        lost behind the lock screen. Event-driven: no polling while waiting."""
+        self.restart_wanted = True
+        if not self.sleeping and not self._screen_locked():
+            self._schedule_start()
+        # else: _on_prepare_for_sleep / _on_lock_changed call _schedule_start
+
+    def _schedule_start(self):
         if self.wait_timer:
             return
-        calm = [0]
 
-        def tick():
-            if not (self.wanted and self.ctl.phone_ready()) or self.session:
-                self.wait_timer = None
-                return False  # no longer needed; update_ready() handles reconnects
-            if self.sleeping or self._screen_locked():
-                calm[0] = 0
-                return True
-            calm[0] += 1
-            if calm[0] < 2:
-                return True
+        def fire():
             self.wait_timer = None
-            self.start()
+            if not self.restart_wanted:
+                return False
+            self.restart_wanted = False
+            if self.wanted and self.ctl.phone_ready() and not self.session:
+                self.start()
+            # phone not back yet: update_ready() starts it when it reconnects
             return False
 
-        self.wait_timer = GLib.timeout_add_seconds(2, tick)
+        self.wait_timer = GLib.timeout_add_seconds(2, fire)  # let the desktop settle
 
     def _permission_failed(self, code=1):
         self.started = False
@@ -530,7 +542,7 @@ class EdgeHop:
         build a fresh one - which, on GNOME 50, means one more Allow dialog."""
         if not self.session and not self.ei:
             return  # already handled (both signals can arrive)
-        self.log(f"Edge hand-off: {why} - setting the edge up again.")
+        self.log(f"Edge hand-off: {why} - edge paused, will ask again when needed.")
         if self.captured:
             self.captured = False
             self.ctl.edge_leave()
@@ -538,16 +550,19 @@ class EdgeHop:
             self.ei.close()
             self.ei = None
         if self.session:
-            try:
-                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close()
+            try:  # async: never block on GNOME while it is locking/suspending
+                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close(
+                    reply_handler=lambda: None, error_handler=lambda e: None)
             except dbus.DBusException:
                 pass
         self.session = None
         self.enabled = False
         self.barrier_ready = False
         self.started = False
-        if self.wanted and self.ctl.phone_ready():
-            self._wait_then_start()  # e.g. after a suspend: wait for wake + unlock
+        if self.wanted and self.ctl.phone_ready() and not self.sleeping:
+            self._wait_then_start()
+        elif self.sleeping:
+            self.restart_wanted = True  # ask after wake + unlock  # e.g. after a suspend: wait for wake + unlock
         # otherwise update_ready() starts it when the phone next connects
         self.ctl.status()
 

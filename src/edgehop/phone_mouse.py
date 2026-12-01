@@ -1064,8 +1064,9 @@ class Controller:
             pass
 
         def failed(e):
-            if attempt < 30:
-                GLib.timeout_add_seconds(2, lambda: self.restart_advertising(attempt + 1))
+            # A few quick retries; the adapter's Powered signal covers the rest.
+            if attempt < 5:
+                GLib.timeout_add_seconds(3, lambda: self.restart_advertising(attempt + 1))
             else:
                 log(f"Advertising restart failed: {e}")
 
