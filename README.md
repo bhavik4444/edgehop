@@ -209,4 +209,4 @@ The project is feature-complete for its original goal, but it's open to contribu
 
 ## License
 
-No license chosen yet.
+[MIT](LICENSE). You're free to use, modify and share it, including commercially, as long as the copyright notice stays with it.
