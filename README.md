@@ -166,6 +166,7 @@ edgehop is a single Python process of about 1,900 lines, with no compiled parts.
 - When the cursor hits the barrier, the compositor freezes the laptop cursor. edgehop then reads your USB mouse's raw events (evdev) and forwards them to the phone. libei, called through `ctypes`, keeps the capture alive, and its events are used as a fallback when no USB mouse is readable. edgehop only listens to the mouse while it's on the phone.
 - Android mice only move by relative amounts, so on entry edgehop pins the phone's cursor against the edge you came in through. From there it counts your movement across the phone, using the calibrated width as the limit. When you push back past that edge, it releases the capture and returns the laptop cursor to where it left.
 - If edgehop quits or crashes, the portal session closes and GNOME gives the cursor back automatically.
+- **Suspend:** edgehop holds a logind *delay* lock. When the laptop starts suspending, it lets go of everything (screen edge, phone link, advertising, Bluetooth services) and releases the lock, so suspend isn't held up and nothing of edgehop runs while asleep. After waking it restarts itself from scratch, like a fresh launch. The phone reconnects by itself within about half a minute, and GNOME asks for the edge permission again once you've unlocked.
 
 ## Load on the laptop
 
