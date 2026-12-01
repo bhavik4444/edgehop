@@ -437,6 +437,9 @@ class Controller:
         self.grab_watch = None
         self.old_pairable = None
         self.tty_state = None
+        self.stopped = False
+        self.suspended = False  # stopped for a suspend; restarts after waking
+        self.sleep_fd = None
         self.adv = None
         self.app = None
         self.edge = None  # EdgeHop, when screen-edge hand-off is on
@@ -724,6 +727,8 @@ class Controller:
         self.update_ready()
 
     def on_device_props(self, interface, changed, invalidated, path=None):
+        if self.stopped:
+            return  # suspending/stopped: a fresh start handles everything
         if interface == ADAPTER_IFACE and path == self.adapter_path and changed.get("Powered"):
             # Adapter came back (e.g. after a resume): advertise again.
             GLib.timeout_add(1000, self.restart_advertising)
@@ -1147,7 +1152,47 @@ class Controller:
             self.loop.quit()
         return handler
 
+    # ---- suspend: stop completely, start fresh after waking ------------
+    def watch_sleep(self):
+        """Hold a logind 'delay' lock so edgehop can let go of everything
+        (screen edge, Bluetooth link, advertising) *before* the laptop sleeps,
+        then let suspend continue at once. After waking, edgehop restarts
+        itself from scratch, exactly like a fresh launch."""
+        self.sleep_fd = None
+        try:
+            login = dbus.Interface(dbus.SystemBus().get_object(
+                "org.freedesktop.login1", "/org/freedesktop/login1"), "org.freedesktop.login1.Manager")
+            self.sleep_fd = login.Inhibit("sleep", "edgehop",
+                                          "Disconnecting the phone mouse before sleep", "delay").take()
+        except dbus.DBusException as e:
+            log(f"Couldn't watch for suspend: {e}")
+        self.bus.add_signal_receiver(self.on_prepare_for_sleep, signal_name="PrepareForSleep",
+                                     dbus_interface="org.freedesktop.login1.Manager")
+
+    def on_prepare_for_sleep(self, going):
+        if going:
+            log("Laptop is suspending: stopping edgehop.")
+            self.suspended = True
+            self.stop()
+            if self.sleep_fd is not None:  # done: let the suspend go ahead now
+                os.close(self.sleep_fd)
+                self.sleep_fd = None
+        elif self.suspended:
+            log("Laptop woke up: starting edgehop fresh in 5 s.")
+            GLib.timeout_add_seconds(5, self.restart_fresh)
+
+    def restart_fresh(self):
+        sys.stdout.flush()
+        os.execv(sys.executable, [sys.executable, "-u"] + sys.argv)
+
     def stop(self):
+        if self.stopped:
+            return
+        self.stopped = True
+        if self.flush_src:
+            GLib.source_remove(self.flush_src)
+            self.flush_src = None
+        self.watch_raw(False)
         if self.tty_state:
             termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, self.tty_state)
         if self.edge:
@@ -1230,6 +1275,7 @@ def main():
         ctl.tray = Tray(ctl)
     try:
         ctl.start()
+        ctl.watch_sleep()
         if not args.tray:
             log(HELP)
             log("On the phone: Settings > Connections > Bluetooth > scan, tap 'Laptop Mouse'.")

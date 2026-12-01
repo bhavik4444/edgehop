@@ -425,9 +425,14 @@ class EdgeHop:
     def close(self):
         if self.captured:
             self.release()
+        if self.wait_timer:
+            GLib.source_remove(self.wait_timer)
+            self.wait_timer = None
+        self.restart_wanted = False
         if self.session:
-            try:
-                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close()
+            try:  # async: never block on GNOME (it may be busy locking for suspend)
+                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close(
+                    reply_handler=lambda: None, error_handler=lambda e: None)
             except dbus.DBusException:
                 pass
             self.session = None
@@ -480,16 +485,10 @@ class EdgeHop:
 
     def _on_prepare_for_sleep(self, going):
         self.sleeping = bool(going)
+        # Suspend itself is handled by the Controller: it stops everything
+        # before the laptop sleeps and restarts edgehop fresh after waking.
         if going:
             self.interrupted = True
-            # Hand the edge back to GNOME *now*: while edgehop holds a capture
-            # session, GNOME Shell can't finish locking the screen and suspend
-            # stalls for logind's full 30 s timeout. GNOME drops the session
-            # on suspend anyway, so nothing is lost.
-            if self.session or self.ei:
-                self._lost_session("laptop is suspending")
-        elif self.restart_wanted and not self._screen_locked():
-            self._schedule_start()
 
     def _on_lock_changed(self, active):
         if active:
