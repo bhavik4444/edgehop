@@ -257,7 +257,7 @@ class EdgeHop:
         so the edge behaves completely normally the rest of the time."""
         if not self.session or not self.barrier_ready:
             return
-        want = self.wanted and bool(self.ctl.report.notifying)
+        want = self.wanted and self.ctl.phone_ready()
         if want and not self.enabled:
             try:
                 self.ic.Enable(self.session, dbus.Dictionary({}, signature="sv"))
@@ -301,7 +301,7 @@ class EdgeHop:
         self.activation_id = int(opts.get("activation_id", 0))
         pos = opts.get("cursor_position")
         self.entry = (float(pos[0]), float(pos[1])) if pos is not None else (0.0, 0.0)
-        if not self.ctl.report.notifying:  # shouldn't happen: edge is off without a phone
+        if not self.ctl.phone_ready():  # shouldn't happen: edge is off without a phone
             self.captured = True
             self.release()
             return

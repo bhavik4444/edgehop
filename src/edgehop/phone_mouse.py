@@ -99,8 +99,31 @@ REPORT_MAP = bytes([
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_BACK, BTN_FWD = 1, 2, 4, 8, 16
 
 # Bluetooth address of the paired phone, saved after it first subscribes.
-PHONE_FILE = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
-                          "edgehop", "phone")
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                          "edgehop")
+PHONE_FILE = os.path.join(CONFIG_DIR, "phone")
+# Last speed set with +/-, so it sticks between runs.
+SPEED_FILE = os.path.join(CONFIG_DIR, "speed")
+# Desktop motion is already accelerated by GNOME and Android accelerates it
+# again, so 1:1 feels far too fast. Start lower.
+DEFAULT_SPEED = 0.5
+
+
+def load_speed():
+    try:
+        with open(SPEED_FILE) as f:
+            return min(8.0, max(0.1, float(f.read().strip())))
+    except (OSError, ValueError):
+        return DEFAULT_SPEED
+
+
+def save_speed(speed):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(SPEED_FILE, "w") as f:
+            f.write(f"{speed:.3f}\n")
+    except OSError:
+        pass
 
 
 def log(msg):
@@ -219,11 +242,11 @@ class Characteristic(dbus.service.Object):
         pass
 
     def notify(self, value):
+        # Always emit: BlueZ forwards it to every client whose subscription
+        # (CCC) is on, including a bonded phone whose subscription BlueZ
+        # restored from storage without calling StartNotify on us.
         self.value = bytes(value)
-        if self.notifying:
-            self.PropertiesChanged(CHRC_IFACE, {"Value": to_bytes_array(self.value)}, [])
-            return True
-        return False
+        self.PropertiesChanged(CHRC_IFACE, {"Value": to_bytes_array(self.value)}, [])
 
 
 class Descriptor(dbus.service.Object):
@@ -372,7 +395,7 @@ class Controller:
         self.phone_mode = False
         self.buttons = 0
         self.held_left = False
-        self.speed = 1.0
+        self.speed = load_speed()
         self.key_step = 25
         self.dx = self.dy = 0.0
         self.wheel = 0
@@ -385,10 +408,12 @@ class Controller:
         self.adv = None
         self.app = None
         self.edge = None  # EdgeHop, when screen-edge hand-off is on
+        self.phone_link = False  # known phone connected (see phone_ready)
+        self.last_ready = False
 
     # ---- status -------------------------------------------------------
     def status(self):
-        link = "phone connected" if self.report.notifying else "waiting for phone"
+        link = "phone connected" if self.phone_ready() else "waiting for phone"
         mode = "PHONE" if self.phone_mode else "DESK"
         grab = " | real mouse" if self.grabbed else ""
         if self.edge is None:
@@ -470,19 +495,42 @@ class Controller:
             except dbus.DBusException:
                 pass
 
-    def on_notify_change(self, on):
-        if on:
-            log("Phone subscribed to mouse reports - ready.")
-            try:
-                self.remember_phone()
-            except (dbus.DBusException, OSError):
-                pass
+    def phone_ready(self):
+        """The phone can receive mouse reports: it subscribed this session, or
+        it's our known (bonded) phone and connected - a bonded phone keeps its
+        subscription across reconnects and doesn't subscribe again."""
+        return bool(self.report.notifying or self.phone_link)
+
+    def refresh_phone_link(self):
+        try:
+            self.phone_link = bool(self.saved_phone()) and any(True for _ in self.connected_phones())
+        except dbus.DBusException:
+            self.phone_link = False
+        self.update_ready()
+        return False  # also used as a one-shot GLib callback
+
+    def update_ready(self):
+        ready = self.phone_ready()
+        if ready == self.last_ready:
+            return
+        self.last_ready = ready
+        if ready:
+            log("Phone ready.")
         else:
-            log("Phone stopped listening (disconnected?).")
+            log("Phone gone (disconnected?).")
             self.set_phone_mode(False, quiet=True)
         if self.edge:
             self.edge.sync()
         self.status()
+
+    def on_notify_change(self, on):
+        if on:
+            log("Phone subscribed to mouse reports.")
+            try:
+                self.remember_phone()
+            except (dbus.DBusException, OSError):
+                pass
+        self.update_ready()
 
     def on_device_props(self, interface, changed, invalidated, path=None):
         if interface != DEVICE_IFACE or "Connected" not in changed:
@@ -494,8 +542,11 @@ class Controller:
             name = path
         if changed["Connected"]:
             log(f"Bluetooth connected: {name}")
+            # Give the link a moment to encrypt before sending reports.
+            GLib.timeout_add(1500, self.refresh_phone_link)
         else:
             log(f"Bluetooth disconnected: {name}")
+            self.refresh_phone_link()
             # Make sure we're advertising again so the phone can come back.
             GLib.timeout_add(500, self.restart_advertising)
 
@@ -557,7 +608,7 @@ class Controller:
         GLib.timeout_add(40, lambda: (self.set_buttons(self.buttons & ~bit), False)[1])
 
     def set_phone_mode(self, on, quiet=False):
-        if on and not self.report.notifying:
+        if on and not self.phone_ready():
             log("Phone isn't connected yet - pair/connect first.")
             return
         self.phone_mode = on
@@ -604,7 +655,7 @@ class Controller:
         return candidates[0][1]
 
     def grab_mouse(self):
-        if not self.report.notifying:
+        if not self.phone_ready():
             log("Phone isn't connected yet.")
             return
         dev = self.find_mouse()
@@ -703,11 +754,13 @@ class Controller:
                 self.grab_mouse()
             return
         if k in "+=":
-            self.speed = min(8.0, self.speed * 1.25)
+            self.speed = min(8.0, self.speed * 1.15)
+            save_speed(self.speed)
             self.status()
             return
         if k in "-_":
-            self.speed = max(0.1, self.speed / 1.25)
+            self.speed = max(0.1, self.speed / 1.15)
+            save_speed(self.speed)
             self.status()
             return
 
