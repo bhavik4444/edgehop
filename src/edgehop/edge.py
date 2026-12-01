@@ -197,6 +197,8 @@ class EdgeHop:
         for sig, fn in (("Activated", self._on_activated), ("Deactivated", self._on_deactivated),
                         ("Disabled", self._on_disabled), ("ZonesChanged", self._on_zones_changed)):
             self.bus.add_signal_receiver(fn, signal_name=sig, dbus_interface=IC_IFACE, path=PORTAL_PATH)
+        self.bus.add_signal_receiver(self._on_session_closed, signal_name="Closed",
+                                     dbus_interface=SESSION_IFACE, path_keyword="path")
 
     def _register_app_id(self):
         """Tell the portal who we are. Without an app ID GNOME shows "An
@@ -442,6 +444,37 @@ class EdgeHop:
         if self.wanted:  # e.g. after a screen change: set the barrier up again
             GLib.timeout_add(500, lambda: (self._setup_barrier(), False)[1])
 
+    def _on_session_closed(self, *args, path=None):
+        if self.session and str(path) == self.session:
+            self._lost_session("GNOME closed the session")
+
+    def _lost_session(self, why):
+        """GNOME can tear the capture session down (seen e.g. around screen locks
+        or display changes). A dead session never fires again, so drop it and
+        build a fresh one - which, on GNOME 50, means one more Allow dialog."""
+        if not self.session and not self.ei:
+            return  # already handled (both signals can arrive)
+        self.log(f"Edge hand-off: {why} - setting the edge up again.")
+        if self.captured:
+            self.captured = False
+            self.ctl.edge_leave()
+        if self.ei:
+            self.ei.close()
+            self.ei = None
+        if self.session:
+            try:
+                dbus.Interface(self.bus.get_object(PORTAL_BUS, self.session), SESSION_IFACE).Close()
+            except dbus.DBusException:
+                pass
+        self.session = None
+        self.enabled = False
+        self.barrier_ready = False
+        self.started = False
+        if self.wanted and self.ctl.phone_ready():
+            GLib.timeout_add(1000, lambda: (self.start(), False)[1])
+        # otherwise update_ready() starts it when the phone next connects
+        self.ctl.status()
+
     def _on_zones_changed(self, session, opts):
         if str(session) == self.session and self.wanted:
             self._setup_barrier()
@@ -485,9 +518,8 @@ class EdgeHop:
 
     def _on_input(self, kind, a, b, source="libei"):
         if kind == "disconnect":
-            self.log("Edge hand-off: compositor closed the input connection.")
-            if self.captured:
-                self.release()
+            # Deferred: we're inside libei's event loop and must not free it here.
+            GLib.idle_add(lambda: (self._lost_session("compositor closed the input connection"), False)[1])
             return
         if not self.captured:
             return
