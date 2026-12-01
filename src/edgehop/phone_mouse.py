@@ -676,7 +676,7 @@ class Controller:
             mgr.UnregisterApplication(self.nudge_app.get_path(),
                                       reply_handler=lambda: None, error_handler=lambda e: None)
         else:
-            mgr.RegisterApplication(self.nudge_app.get_path(), {},
+            mgr.RegisterApplication(self.nudge_app.get_path(), dbus.Dictionary({}, signature="sv"),
                                     reply_handler=lambda: None,
                                     error_handler=lambda e: log(f"Nudge failed: {e}"))
         self.nudge_registered = not self.nudge_registered
@@ -1079,10 +1079,13 @@ class Controller:
             else:
                 log(f"Advertising restart failed: {e}")
 
-        ad_mgr.RegisterAdvertisement(
-            self.adv.get_path(), {},
-            reply_handler=lambda: attempt and log(f"Advertising as '{DEVICE_NAME}' again."),
-            error_handler=failed)
+        try:
+            ad_mgr.RegisterAdvertisement(
+                self.adv.get_path(), dbus.Dictionary({}, signature="sv"),
+                reply_handler=lambda: attempt and log(f"Advertising as '{DEVICE_NAME}' again."),
+                error_handler=failed)
+        except (dbus.DBusException, ValueError) as e:  # never let a retry die silently
+            failed(e)
         return False
 
     def start(self):
@@ -1099,14 +1102,14 @@ class Controller:
 
         gatt_mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), GATT_MANAGER_IFACE)
         gatt_mgr.RegisterApplication(
-            APP_PATH, {},
+            APP_PATH, dbus.Dictionary({}, signature="sv"),
             reply_handler=lambda: log("HID mouse service registered."),
             error_handler=self.fatal("Registering GATT service failed"))
 
         self.adv = Advertisement(self.bus)
         ad_mgr = dbus.Interface(self.bus.get_object(BLUEZ, self.adapter_path), AD_MANAGER_IFACE)
         ad_mgr.RegisterAdvertisement(
-            self.adv.get_path(), {},
+            self.adv.get_path(), dbus.Dictionary({}, signature="sv"),
             reply_handler=lambda: log(f"Advertising as '{DEVICE_NAME}'."),
             error_handler=self.fatal("Advertising failed"))
 
