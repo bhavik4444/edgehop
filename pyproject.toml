@@ -1,0 +1,27 @@
+[project]
+name = "edgehop"
+version = "0.1.0"
+description = "Use a Linux laptop as a Bluetooth LE mouse for an Android phone"
+readme = "README.md"
+authors = [
+    { name = "bhavik4444" }
+]
+requires-python = ">=3.12"
+keywords = ["bluetooth", "ble", "hid", "mouse", "android", "bluez", "linux"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Hardware",
+]
+# Runtime needs dbus-python, PyGObject and (optionally) evdev. They are left out
+# on purpose: install them from the distro instead of building from PyPI:
+#   sudo apt install python3-dbus python3-gi python3-evdev
+dependencies = []
+
+[project.scripts]
+# `edgehop` runs edgehop.phone_mouse:main (re-exported by the package).
+edgehop = "edgehop:main"
+
+[build-system]
+requires = ["uv_build>=0.12.21,<0.13.0"]
+build-backend = "uv_build"
