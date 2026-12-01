@@ -447,6 +447,10 @@ class Controller:
         self.nudging = False
         self.nudge_tries = 0
         self.relinked = False  # dropped the link once to force a fresh resubscribe
+        # This link has been checked to really carry reports. report.notifying
+        # mirrors BlueZ (only StartNotify/StopNotify change it); BlueZ may keep
+        # it on across a reconnect, so every new link gets one nudge first.
+        self.link_checked = False
         self.raw_dev = None  # USB mouse read directly while the cursor is on the phone
         self.raw_watch = None
         self.flush_src = None  # 8 ms send timer, only runs while on the phone
@@ -604,13 +608,13 @@ class Controller:
                 dropped = True
             except dbus.DBusException:
                 pass
-        if dropped and self.report.notifying:
-            self.report.notifying = False  # its subscription is gone with the link
+        if dropped:
+            self.link_checked = False
             self.update_ready()
 
     def phone_ready(self):
         """The phone is subscribed to mouse reports, so they actually arrive."""
-        return bool(self.report.notifying)
+        return bool(self.report.notifying) and self.link_checked
 
     def refresh_phone_link(self):
         """Called shortly after a device (dis)connects."""
@@ -618,7 +622,9 @@ class Controller:
             self.phone_link = bool(self.saved_phone()) and any(True for _ in self.connected_phones())
         except dbus.DBusException:
             self.phone_link = False
-        if self.phone_link and not self.report.notifying and not self.nudging:
+        if not self.phone_link:
+            self.link_checked = False
+        if self.phone_link and not self.link_checked and not self.nudging:
             self.nudging = True
             self.nudge_tries = 0
             self.retry_nudge()
@@ -630,13 +636,19 @@ class Controller:
         first 'Service Changed' if it arrives while it's still setting up the
         link. After a few tries, drop the link once so the phone reconnects
         from scratch."""
-        if self.report.notifying or not self.phone_link:
+        if not self.phone_link or self.link_checked:
             self.nudging = False
+            return False
+        if self.nudge_tries > 0 and self.report.notifying:
+            # Nudged at least once and BlueZ has the phone subscribed.
+            self.link_checked = True
+            self.nudging = False
+            self.update_ready()
             return False
         if self.nudge_tries < 4:
             self.nudge_tries += 1
             self.nudge_phone()
-            GLib.timeout_add(3000, self.retry_nudge)
+            GLib.timeout_add(2000 if self.nudge_tries == 1 else 3000, self.retry_nudge)
             return False
         self.nudging = False
         if not self.relinked:
@@ -693,6 +705,7 @@ class Controller:
         if on:
             log("Phone subscribed to mouse reports.")
             self.relinked = False
+            self.link_checked = True
             try:
                 self.remember_phone()
             except (dbus.DBusException, OSError):
@@ -722,19 +735,15 @@ class Controller:
         if changed["Connected"]:
             log(f"Bluetooth connected: {name}")
             if is_phone:
-                # A new link never carries the old subscription (BlueZ drops
-                # it on disconnect), so always make the phone subscribe again.
-                self.report.notifying = False
+                self.link_checked = False  # new link: nudge before trusting it
                 self.update_ready()
             # Give the link a moment to encrypt before sending reports.
             GLib.timeout_add(1500, self.refresh_phone_link)
         else:
             log(f"Bluetooth disconnected: {name}")
-            if is_phone and self.report.notifying:
-                # BlueZ forgets the phone's subscription when the link drops
-                # (and doesn't tell us), so forget it too: the next connection
-                # then goes through nudge_phone() and the phone resubscribes.
-                self.report.notifying = False
+            if is_phone:
+                # The next link goes through nudge_phone() before it's trusted.
+                self.link_checked = False
             self.refresh_phone_link()
             # Make sure we're advertising again so the phone can come back.
             GLib.timeout_add(500, self.restart_advertising)
