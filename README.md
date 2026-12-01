@@ -6,7 +6,7 @@ Move your mouse off the edge of your laptop screen and it hops onto your phone.
 
 Push the cursor off one edge of your screens and it carries on across the phone. Push it back past the phone's edge and it returns to the laptop. There's no fake monitor and no display-settings change, and no window can ever end up "on the phone". Only the cursor crosses over.
 
-> **Status: early prototype.** It is being built on Ubuntu 26.04 (GNOME 50, Wayland) with BlueZ 5.85 and a Samsung Galaxy S25 Ultra.
+> **Status: complete.** It works end to end and is used daily on Ubuntu 26.04 (GNOME 50, Wayland) with BlueZ 5.85 and a Samsung Galaxy S25 Ultra. Issues and pull requests are welcome; see [Contributing](#contributing).
 
 > **AI-generated code:** this code is purely AI-generated (with Claude), with human assistance and guidance: the idea, design decisions, testing and direction come from a human; the code itself was written by AI.
 
@@ -123,7 +123,22 @@ systemctl --user stop edgehop
 | `--mouse /dev/input/eventN` | Which mouse to read. By default edgehop picks one automatically: it prefers one named "gaming"/"g360" and skips virtual devices. |
 | `--tray` | Background mode with the top-bar icon. The launcher uses this. |
 
-## How it works
+## Architecture
+
+edgehop is a single Python process of about 1,900 lines, with no compiled parts. Everything runs in one GLib main loop, so there are no threads, and the loop sleeps until the next event arrives.
+
+| File | Role |
+|---|---|
+| `phone_mouse.py` | Launcher. Adds `src/` to the path and calls `edgehop.main()`. |
+| `src/edgehop/phone_mouse.py` | The core. It handles the BlueZ D-Bus objects: the GATT application with the HID and Battery services, the advertisement, and the pairing agent. It also builds the HID reports, owns the `Controller` that tracks the connection state, nudges the phone to re-subscribe, reads raw mouse input through evdev, saves settings in `~/.config/edgehop/`, and provides terminal mode and command-line options. |
+| `src/edgehop/edge.py` | Edge hand-off. `EdgeHop` drives the InputCapture portal: session, zones, pointer barrier, enable and release. `LibEI` is a small `ctypes` wrapper for libei. This file also tracks the cursor's position on the phone and handles calibration. |
+| `src/edgehop/tray.py` | The top-bar icon and menu (AyatanaAppIndicator3 + GTK 3), plus the pairing dialog and notifications. It only calls methods on the `Controller`. |
+| `packaging/` | The systemd user unit (`edgehop.service`) and the app-grid launcher (`io.github.bhavik4444.edgehop.desktop`). The launcher's file name is the app ID the portal sees. |
+| `install.sh` / `uninstall.sh` | Install or remove the unit and launcher. |
+
+**States:** *waiting for phone* → *phone connected* (the barrier is armed) → *cursor on phone* (input is captured and forwarded) → back to *phone connected* when you cross the phone's edge. Switching **Phone connection** off stops advertising and drops the link until you switch it back on.
+
+### How it works
 
 ```
  screen edge hit ──► InputCapture portal ──► compositor freezes the laptop cursor
@@ -152,7 +167,19 @@ systemctl --user stop edgehop
 - Android mice only move by relative amounts, so on entry edgehop pins the phone's cursor against the edge you came in through. From there it counts your movement across the phone, using the calibrated width as the limit. When you push back past that edge, it releases the capture and returns the laptop cursor to where it left.
 - If edgehop quits or crashes, the portal session closes and GNOME gives the cursor back automatically.
 
-**Cost:** about 0% CPU while idle, a little while the cursor is on the phone, and roughly 60 MB of memory. While the phone is connected, the radio exchanges a tiny packet every 7.5–15 ms, comparable to any Bluetooth mouse. While waiting, it advertises about once a second.
+## Load on the laptop
+
+These were measured with `top` on the development laptop:
+
+| Situation | CPU | Memory |
+|---|---|---|
+| Running, cursor on the laptop | 0% (the process sleeps) | ~58 MB |
+| Cursor on the phone, mouse moving | ~2–3% of one core | ~58 MB |
+
+- **Idle really is idle.** The 8 ms send timer and the raw-mouse watch only exist while the cursor is on the phone. On the laptop, edgehop just waits for D-Bus events.
+- **Most of the memory is the GTK tray icon and Python itself.** Terminal mode, which has no icon, uses less.
+- **Bluetooth radio:** while the phone is connected, the link exchanges a tiny packet every 7.5–15 ms, the same as any Bluetooth mouse. While waiting for the phone, it advertises about once a second. Audio and other Bluetooth devices keep working alongside it.
+- **It can't harm the Bluetooth module.** edgehop uses only the standard BlueZ interfaces. It doesn't touch firmware, drivers or power limits, and the faster interval in the [recommended setting](#recommended-faster-bluetooth-for-less-lag) is within the Bluetooth spec and is what real mice ask for. The only cost is a little extra battery while the phone is connected.
 
 ## Troubleshooting
 
@@ -175,6 +202,10 @@ systemctl --user stop edgehop
 - [x] Background app with a top-bar icon.
 - [ ] Detect phone rotation, or calibrate automatically.
 - [ ] Optional keyboard forwarding while the cursor is on the phone.
+
+## Contributing
+
+The project is feature-complete for its original goal, but it's open to contributions. Bug reports, testing on other phones or desktops (KDE, other GNOME versions), and the roadmap items above are all welcome. Open an issue to discuss a bigger change, or send a pull request directly for small fixes. To try your changes, stop the app (`systemctl --user stop edgehop`) and run `python3 phone_mouse.py` in a terminal.
 
 ## License
 
